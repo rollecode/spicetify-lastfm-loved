@@ -7,9 +7,9 @@
   "authors": [
     {
       "name": "rolle",
-      "url": "https://github.com/ronilaukkarinen"
+      "url": "https://github.com/rollecode"
     }
   ],
   "tags": ["lastfm", "loved", "playlist", "columns"],
-  "version": "2.0.0"
+  "version": "2.0.1"
 }

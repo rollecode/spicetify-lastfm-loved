@@ -1,3 +1,7 @@
+### 2.0.1: 2026-08-29
+
+* Hide unloved hearts until row hover
+
 ### 2.0.0: 2026-08-29
 
 * Show Last.fm play counts on track rows

@@ -521,10 +521,25 @@
             border: 0;
             padding: 0;
         }
-        .lastfm-loved-badge:hover { opacity: 1; }
+        .lastfm-loved-badge:hover { opacity: 1; color: var(--spice-text, #fff); }
         .lastfm-loved-badge svg { fill: currentColor; }
         .lastfm-loved-badge[data-loved="1"] { color: var(--spice-button-active, #1ed760); opacity: 1; }
         .lastfm-loved-badge[data-busy="1"] { opacity: .4; pointer-events: none; }
+
+        /* Unloved rows stay bare until hover, the way Spotify's own add button behaves. */
+        .lastfm-loved-badge[data-loved="0"]:not(.lastfm-loved-nowplaying) {
+            opacity: 0;
+            pointer-events: none;
+        }
+        [role="row"]:hover .lastfm-loved-badge[data-loved="0"],
+        [role="row"]:focus-within .lastfm-loved-badge[data-loved="0"] {
+            opacity: .7;
+            pointer-events: auto;
+        }
+        [role="row"]:hover .lastfm-loved-badge[data-loved="0"]:hover {
+            opacity: 1;
+            color: var(--spice-text, #fff);
+        }
         .lastfm-loved-cell { display: flex; align-items: center; justify-content: center; }
         .lastfm-plays-cell {
             display: flex;

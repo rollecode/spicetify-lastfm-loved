@@ -2,7 +2,7 @@
 
 [![JavaScript](https://img.shields.io/badge/JavaScript-F7DF1E?style=for-the-badge&logo=javascript&logoColor=black)](https://developer.mozilla.org/en-US/docs/Web/JavaScript)
 [![Spotify](https://img.shields.io/badge/Spotify-1ED760?style=for-the-badge&logo=spotify&logoColor=white)](https://spicetify.app/)
-[![Last.fm](https://img.shields.io/badge/Last.fm-D51007?style=for-the-badge&logo=last.fm&logoColor=white)](https://last.fm/) ![Version](https://img.shields.io/badge/version-2.0.0-blue?style=for-the-badge)
+[![Last.fm](https://img.shields.io/badge/Last.fm-D51007?style=for-the-badge&logo=last.fm&logoColor=white)](https://last.fm/) ![Version](https://img.shields.io/badge/version-2.0.1-blue?style=for-the-badge)
 
 A [Spicetify](https://github.com/spicetify) extension that shows your Last.fm play count and loved status on every track row in Spotify, with clickable hearts.
 
@@ -13,6 +13,7 @@ A [Spicetify](https://github.com/spicetify) extension that shows your Last.fm pl
 - Real **Loved** and **Your plays** columns in track lists, with headers
 - A loved heart next to the plus button in the now playing bar
 - Click any heart to love or unlove the track on Last.fm
+- Unloved rows stay bare until you hover them, like Spotify's own add button
 - Your whole library is synced into a local cache, so rendering makes no network calls
 - New scrobbles are picked up once a minute, loves every five minutes
 - No custom columns, so it does not fight other extensions such as sort-play
