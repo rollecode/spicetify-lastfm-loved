@@ -82,6 +82,8 @@ spicetify config extensions lastfmLoved.js
 spicetify apply
 ```
 
+`Spicetify.lastfmLoved` exposes `plays`, `loved`, `lookup`, `readRow`, `pageArtist`, `fullSync` and `repaint` in the console for debugging.
+
 For a fast iteration loop, run `spicetify enable-devtools`, then copy the file straight into the patched bundle and reload the renderer instead of re-applying:
 
 ```bash

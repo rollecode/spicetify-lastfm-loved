@@ -22,6 +22,7 @@
     const LOVED_POLL_MS = 5 * 60 * 1000;
     const AUTH_POLL_MS = 3000;
     const AUTH_TIMEOUT_MS = 180 * 1000;
+    const REPAINT_DEBOUNCE_MS = 60;
     const LOVED_COLUMN = '60px';
     const PLAYS_COLUMN = 'minmax(80px, 0.6fr)';
     const SEP = '␟';
@@ -500,7 +501,7 @@
         }
     }
 
-    const HEART = '<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M8 14.5 1.9 8.2A3.8 3.8 0 0 1 8 3.6a3.8 3.8 0 0 1 6.1 4.6z"/></svg>';
+    const HEART = '<svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true"><path d="M8 14.5 1.9 8.2A3.8 3.8 0 0 1 8 3.6a3.8 3.8 0 0 1 6.1 4.6z"/></svg>';
 
     function injectStyles() {
         if (document.getElementById('lastfm-loved-style')) {
@@ -528,14 +529,47 @@
         .lastfm-plays-cell {
             display: flex;
             align-items: center;
-            justify-content: flex-end;
-            padding-inline-end: 16px;
+            justify-content: center;
             color: var(--spice-subtext, #b3b3b3);
             font-variant-numeric: tabular-nums;
         }
+        .lastfm-column-head { justify-content: center; background: none; }
+        .lastfm-column-head > div { display: flex; justify-content: center; width: 100%; background: none; }
+        .lastfm-column-head span { background: none; color: inherit; padding: 0; margin: 0; }
+        .lastfm-plays-cell > span { padding: 0; margin: 0; }
         .lastfm-loved-nowplaying { margin-inline-start: 4px; }
         `;
         document.head.appendChild(style);
+    }
+
+    // Album pages print the artist once, beside the album title.
+    function pageArtist() {
+        const path = Spicetify.Platform?.History?.location?.pathname || '';
+        if (!/^\/(album|artist)\//.test(path)) {
+            return '';
+        }
+
+        for (let el = document.querySelector('main h1'); el; el = el.parentElement) {
+            const link = el.querySelector?.('a[href^="/artist/"]');
+            if (link) {
+                return link.textContent.trim();
+            }
+        }
+        return '';
+    }
+
+    // Artist pages carry no per-row link and no usable heading, but every row has
+    // a "Play <title> by <artist>" control to read the artist back out of.
+    function rowArtistFromLabel(row, title) {
+        const label = [...row.querySelectorAll('button')]
+            .map(button => button.getAttribute('aria-label'))
+            .find(value => value && value.includes(title));
+        if (!label) {
+            return '';
+        }
+
+        const tail = label.slice(label.indexOf(title) + title.length).trim();
+        return tail.replace(/^\S+\s+/, '').trim();
     }
 
     function readRow(row) {
@@ -550,10 +584,11 @@
             return null;
         }
 
-        const artistLink = titleCell.querySelector('a[href^="/artist/"]');
-        const subtitle = titleCell.querySelector('span[data-encore-id="text"]:last-of-type');
-        const artist = (artistLink?.textContent || subtitle?.textContent || '').split(/\s*,\s*/)[0].trim();
         const title = titleNode.textContent.trim();
+        const artistLink = titleCell.querySelector('a[href^="/artist/"]');
+        const artist = (artistLink?.textContent || rowArtistFromLabel(row, title) || pageArtist() || '')
+            .split(/\s*,\s*/)[0]
+            .trim();
 
         if (!artist || !title) {
             return null;
@@ -583,6 +618,8 @@
         return true;
     }
 
+    // Plain text, no button: these columns do not sort, and an unstyled button
+    // renders with the browser's default chrome whenever the model has none to copy.
     function makeHeaderCell(model, label) {
         const cell = document.createElement('div');
         cell.className = `${model.className} lastfm-column-head`;
@@ -591,18 +628,13 @@
         cell.tabIndex = -1;
 
         const inner = document.createElement('div');
-        const button = document.createElement('button');
-        button.className = model.querySelector('button')?.className || '';
-        button.tabIndex = -1;
-
         const text = document.createElement('span');
         const modelText = model.querySelector('span[data-encore-id="text"]');
         text.className = modelText ? modelText.className : '';
         text.setAttribute('data-encore-id', 'text');
         text.textContent = label;
 
-        button.appendChild(text);
-        inner.appendChild(button);
+        inner.appendChild(text);
         cell.appendChild(inner);
         return cell;
     }
@@ -672,8 +704,14 @@
         badge.dataset.loved = state.loved ? '1' : '0';
         badge.title = state.loved ? 'Loved on Last.fm, click to unlove' : 'Not loved on Last.fm, click to love';
 
-        playsCell.className = `lastfm-plays-cell ${info.textClass}`;
-        playsCell.textContent = state.plays || '';
+        // The encore class carries its own padding, so it goes on the span, not the cell.
+        let count = playsCell.querySelector('span');
+        if (!count) {
+            count = document.createElement('span');
+            playsCell.appendChild(count);
+        }
+        count.className = info.textClass;
+        count.textContent = state.plays || '';
         playsCell.title = `${state.plays} plays on Last.fm`;
     }
 
@@ -734,21 +772,23 @@
         decorateNowPlaying();
     }
 
-    let frame = 0;
+    let queued = 0;
 
+    // A timer, not requestAnimationFrame: Chromium pauses rAF while the window is
+    // hidden or occluded, which left every row undecorated in the background.
     function repaint(force) {
         if (force) {
             for (const row of document.querySelectorAll('[data-lastfm-stamp]')) {
                 delete row.dataset.lastfmStamp;
             }
         }
-        if (frame) {
+        if (queued) {
             return;
         }
-        frame = requestAnimationFrame(() => {
-            frame = 0;
+        queued = setTimeout(() => {
+            queued = 0;
             scan();
-        });
+        }, REPAINT_DEBOUNCE_MS);
     }
 
     async function connect(apiKey, sharedSecret) {
@@ -846,6 +886,8 @@
         }
 
         new Spicetify.Menu.Item('Last.fm loved', false, openConfig).register();
+
+        Spicetify.lastfmLoved = { plays, loved, lookup, pageArtist, readRow, fullSync, repaint };
 
         new MutationObserver(() => repaint(false)).observe(document.body, { childList: true, subtree: true });
         Spicetify.Player.addEventListener('songchange', () => repaint(false));

@@ -11,6 +11,11 @@
 * Add Loved and Your plays columns with headers
 * Add loved heart to now playing bar
 * Handle single-track Last.fm responses
+* Center the heart and count under their headings
+* Fix white button background in column headers
+* Fix repaints stalling while window is hidden
+* Read artist from play control on album pages
+* Expose Spicetify.lastfmLoved for debugging
 
 ### 1.2.2: 2025-09-22
 
