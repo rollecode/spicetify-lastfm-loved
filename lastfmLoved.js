@@ -22,6 +22,8 @@
     const LOVED_POLL_MS = 5 * 60 * 1000;
     const AUTH_POLL_MS = 3000;
     const AUTH_TIMEOUT_MS = 180 * 1000;
+    const LOVED_COLUMN = '60px';
+    const PLAYS_COLUMN = 'minmax(80px, 0.6fr)';
     const SEP = '␟';
 
     let config = { apiKey: '', sharedSecret: '', username: '', sessionKey: '' };
@@ -189,6 +191,9 @@
     }
 
     const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+    // Last.fm collapses a one-item list into a bare object instead of an array.
+    const asArray = value => (Array.isArray(value) ? value : value ? [value] : []);
 
     function loadConfig() {
         try {
@@ -368,7 +373,7 @@
 
             const skippedPlays = await fetchAllPages('user.getTopTracks', (data, page) => {
                 const top = data.toptracks;
-                for (const track of top.track || []) {
+                for (const track of asArray(top.track)) {
                     plays.set(makeKey(track.artist.name, track.name), Number(track.playcount) || 0);
                 }
                 if (page === 1) {
@@ -382,7 +387,7 @@
 
             const skippedLoved = await fetchAllPages('user.getLovedTracks', data => {
                 const list = data.lovedtracks;
-                for (const track of list.track || []) {
+                for (const track of asArray(list.track)) {
                     loved.add(makeKey(track.artist.name, track.name));
                 }
                 return Number(list['@attr'].totalPages) || 1;
@@ -418,7 +423,7 @@
                 from: lastScrobbleTs + 1
             });
 
-            const tracks = data.recenttracks?.track || [];
+            const tracks = asArray(data.recenttracks?.track);
             let newest = lastScrobbleTs;
             let changed = false;
 
@@ -451,7 +456,7 @@
             const data = await apiGet({ method: 'user.getLovedTracks', user: config.username, limit: 200, page: 1 });
             let changed = false;
 
-            for (const track of data.lovedtracks?.track || []) {
+            for (const track of asArray(data.lovedtracks?.track)) {
                 const key = makeKey(track.artist.name, track.name);
                 if (!loved.has(key)) {
                     loved.add(key);
@@ -508,10 +513,8 @@
         .lastfm-loved-badge {
             display: inline-flex;
             align-items: center;
-            gap: 6px;
-            margin-inline-end: 16px;
             color: var(--spice-subtext, #b3b3b3);
-            opacity: .75;
+            opacity: .7;
             cursor: pointer;
             background: none;
             border: 0;
@@ -521,13 +524,22 @@
         .lastfm-loved-badge svg { fill: currentColor; }
         .lastfm-loved-badge[data-loved="1"] { color: var(--spice-button-active, #1ed760); opacity: 1; }
         .lastfm-loved-badge[data-busy="1"] { opacity: .4; pointer-events: none; }
-        .lastfm-loved-count { font-variant-numeric: tabular-nums; min-width: 1.5em; text-align: right; }
+        .lastfm-loved-cell { display: flex; align-items: center; justify-content: center; }
+        .lastfm-plays-cell {
+            display: flex;
+            align-items: center;
+            justify-content: flex-end;
+            padding-inline-end: 16px;
+            color: var(--spice-subtext, #b3b3b3);
+            font-variant-numeric: tabular-nums;
+        }
+        .lastfm-loved-nowplaying { margin-inline-start: 4px; }
         `;
         document.head.appendChild(style);
     }
 
     function readRow(row) {
-        const cells = row.querySelectorAll('[role="gridcell"]');
+        const cells = [...row.querySelectorAll('[role="gridcell"]')];
         if (cells.length < 2) {
             return null;
         }
@@ -547,12 +559,78 @@
             return null;
         }
 
-        const target = cells[cells.length - 1];
+        const durationCell = cells.filter(c => !c.classList.contains('lastfm-loved-cell') && !c.classList.contains('lastfm-plays-cell')).pop();
 
-        // Match whatever encore text class the duration uses, so the badge tracks Spotify's own sizing.
-        const sibling = target.querySelector('[data-encore-id="text"]');
+        // Match whatever encore text class the duration uses, so the count tracks Spotify's own sizing.
+        const sibling = durationCell.querySelector('[data-encore-id="text"]');
 
-        return { artist, title, target, textClass: sibling ? sibling.className : '' };
+        return { artist, title, durationCell, textClass: sibling ? sibling.className : '' };
+    }
+
+    // Spotify keeps the track list layout in an inline custom property, so two extra
+    // tracks before [last] give real columns without touching any obfuscated class.
+    function ensureColumns(grid) {
+        const template = grid.style.getPropertyValue('--grid-template-columns');
+        if (!template || !template.includes('[last]')) {
+            return false;
+        }
+        if (!template.includes('[lfmLoved]')) {
+            grid.style.setProperty(
+                '--grid-template-columns',
+                template.replace('[last]', `[lfmLoved] ${LOVED_COLUMN} [lfmPlays] ${PLAYS_COLUMN} [last]`)
+            );
+        }
+        return true;
+    }
+
+    function makeHeaderCell(model, label) {
+        const cell = document.createElement('div');
+        cell.className = `${model.className} lastfm-column-head`;
+        cell.setAttribute('role', 'columnheader');
+        cell.setAttribute('aria-sort', 'none');
+        cell.tabIndex = -1;
+
+        const inner = document.createElement('div');
+        const button = document.createElement('button');
+        button.className = model.querySelector('button')?.className || '';
+        button.tabIndex = -1;
+
+        const text = document.createElement('span');
+        const modelText = model.querySelector('span[data-encore-id="text"]');
+        text.className = modelText ? modelText.className : '';
+        text.setAttribute('data-encore-id', 'text');
+        text.textContent = label;
+
+        button.appendChild(text);
+        inner.appendChild(button);
+        cell.appendChild(inner);
+        return cell;
+    }
+
+    function ensureHeader(grid) {
+        const headers = [...grid.querySelectorAll('[role="columnheader"]')];
+        if (!headers.length || headers.some(h => h.classList.contains('lastfm-column-head'))) {
+            return;
+        }
+
+        const last = headers[headers.length - 1];
+        const model = headers.find(h => h.querySelector('span[data-encore-id="text"]')) || last;
+
+        last.before(makeHeaderCell(model, 'Loved'));
+        last.before(makeHeaderCell(model, 'Your plays'));
+
+        const columns = headers.length + 2;
+        grid.setAttribute('aria-colcount', String(columns));
+        [...grid.querySelectorAll('[role="columnheader"]')].forEach((cell, index) => {
+            cell.setAttribute('aria-colindex', String(index + 1));
+        });
+    }
+
+    function makeHeart(className) {
+        const button = document.createElement('button');
+        button.className = className;
+        button.innerHTML = HEART;
+        return button;
     }
 
     function decorate(row) {
@@ -568,34 +646,92 @@
         }
         row.dataset.lastfmStamp = stamp;
 
-        let badge = row.querySelector('.lastfm-loved-badge');
-        if (!badge) {
-            badge = document.createElement('button');
-            badge.className = 'lastfm-loved-badge';
-            badge.innerHTML = `${HEART}<span class="lastfm-loved-count"></span>`;
-            badge.addEventListener('click', event => {
-                event.stopPropagation();
-                event.preventDefault();
-                toggleLove(info.artist, info.title, badge);
-            });
-            info.target.prepend(badge);
+        let lovedCell = row.querySelector('.lastfm-loved-cell');
+        let playsCell = row.querySelector('.lastfm-plays-cell');
+
+        if (!lovedCell) {
+            lovedCell = document.createElement('div');
+            lovedCell.className = 'lastfm-loved-cell';
+            lovedCell.setAttribute('role', 'gridcell');
+            lovedCell.appendChild(makeHeart('lastfm-loved-badge'));
+
+            playsCell = document.createElement('div');
+            playsCell.className = 'lastfm-plays-cell';
+            playsCell.setAttribute('role', 'gridcell');
+
+            info.durationCell.before(lovedCell);
+            info.durationCell.before(playsCell);
         }
 
+        const badge = lovedCell.querySelector('.lastfm-loved-badge');
+        badge.onclick = event => {
+            event.stopPropagation();
+            event.preventDefault();
+            toggleLove(info.artist, info.title, badge);
+        };
         badge.dataset.loved = state.loved ? '1' : '0';
-        badge.title = `${info.artist} - ${info.title}: ${state.plays} plays on Last.fm`;
+        badge.title = state.loved ? 'Loved on Last.fm, click to unlove' : 'Not loved on Last.fm, click to love';
 
-        const count = badge.querySelector('.lastfm-loved-count');
-        count.className = `lastfm-loved-count ${info.textClass}`;
-        count.textContent = state.plays || '';
+        playsCell.className = `lastfm-plays-cell ${info.textClass}`;
+        playsCell.textContent = state.plays || '';
+        playsCell.title = `${state.plays} plays on Last.fm`;
+    }
+
+    function nowPlayingTrack() {
+        const item = Spicetify.Player?.data?.item;
+        if (!item) {
+            return null;
+        }
+        const artist = item.metadata?.artist_name || item.artists?.[0]?.name;
+        const title = item.metadata?.title || item.name;
+        return artist && title ? { artist, title } : null;
+    }
+
+    function decorateNowPlaying() {
+        const bar = document.querySelector('[data-testid="now-playing-widget"]');
+        const track = nowPlayingTrack();
+        if (!bar || !track) {
+            return;
+        }
+
+        const plus = [...bar.querySelectorAll('button')]
+            .find(b => /add to playlist|save to your library|liked songs/i.test(b.getAttribute('aria-label') || ''));
+        if (!plus) {
+            return;
+        }
+
+        let badge = bar.querySelector('.lastfm-loved-nowplaying');
+        if (!badge) {
+            badge = makeHeart('lastfm-loved-badge lastfm-loved-nowplaying');
+            plus.after(badge);
+        }
+
+        const state = lookup(track.artist, track.title);
+        badge.onclick = event => {
+            event.stopPropagation();
+            event.preventDefault();
+            toggleLove(track.artist, track.title, badge);
+        };
+        badge.dataset.loved = state.loved ? '1' : '0';
+        badge.title = `${state.plays} plays on Last.fm, click to ${state.loved ? 'unlove' : 'love'}`;
     }
 
     function scan() {
         if (!configured()) {
             return;
         }
+
+        for (const grid of document.querySelectorAll('[role="grid"]')) {
+            if (ensureColumns(grid)) {
+                ensureHeader(grid);
+            }
+        }
+
         for (const row of document.querySelectorAll('div[role="row"][aria-rowindex]')) {
             decorate(row);
         }
+
+        decorateNowPlaying();
     }
 
     let frame = 0;
@@ -712,6 +848,7 @@
         new Spicetify.Menu.Item('Last.fm loved', false, openConfig).register();
 
         new MutationObserver(() => repaint(false)).observe(document.body, { childList: true, subtree: true });
+        Spicetify.Player.addEventListener('songchange', () => repaint(false));
         repaint(true);
 
         if (configured() && (!plays.size || Date.now() - syncedAt > FULL_SYNC_MAX_AGE_MS)) {

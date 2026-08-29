@@ -8,7 +8,9 @@
 * Add one-click Last.fm connect, no manual md5
 * Retry and skip failed sync pages
 * Match badge size to Spotify text
-* Drop custom column and grid rewrites
+* Add Loved and Your plays columns with headers
+* Add loved heart to now playing bar
+* Handle single-track Last.fm responses
 
 ### 1.2.2: 2025-09-22
 

@@ -8,8 +8,9 @@ A [Spicetify](https://github.com/spicetify) extension that shows your Last.fm pl
 
 ## Features
 
-- Play count and heart on every track row, in every list view
-- Click the heart to love or unlove the track on Last.fm
+- Real **Loved** and **Your plays** columns in track lists, with headers
+- A loved heart next to the plus button in the now playing bar
+- Click any heart to love or unlove the track on Last.fm
 - Your whole library is synced into a local cache, so rendering makes no network calls
 - New scrobbles are picked up once a minute, loves every five minutes
 - No custom columns, so it does not fight other extensions such as sort-play
@@ -18,7 +19,7 @@ A [Spicetify](https://github.com/spicetify) extension that shows your Last.fm pl
 
 The extension syncs `user.getTopTracks` and `user.getLovedTracks` into IndexedDB once, then keeps that cache warm with `user.getRecentTracks`. Drawing a row is a local map lookup. Only loving and unloving hits the network at click time.
 
-Rows are found through role and aria attributes rather than Spotify's obfuscated class names, so a Spotify update does not silently kill the hearts.
+Rows are found through role and aria attributes rather than Spotify's obfuscated class names, so a Spotify update does not silently kill the hearts. The two columns are added by extending Spotify's own `--grid-template-columns` custom property, so widths stay responsive and no other extension's layout is rewritten.
 
 ## Setup
 
