@@ -1,6 +1,6 @@
 {
-  "name": "LastFM Loved Tracks",
-  "description": "Add Last.fm loved tracks column to Spotify playlists and artist views with clickable heart icons",
+  "name": "Last.fm play counts and loved tracks",
+  "description": "Show Last.fm play counts and clickable loved hearts on Spotify track rows",
   "preview": "preview.png",
   "main": "lastfmLoved.js",
   "readme": "README.md",
@@ -11,5 +11,5 @@
     }
   ],
   "tags": ["lastfm", "loved", "playlist", "columns"],
-  "version": "1.2.1"
+  "version": "2.0.0"
 }

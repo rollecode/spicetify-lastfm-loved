@@ -1,3 +1,15 @@
+### 2.0.0: 2026-08-29
+
+* Show Last.fm play counts on track rows
+* Sync whole library into local IndexedDB cache
+* Drop per-row track.getInfo calls
+* Rebuild row detection on role and aria attributes
+* Fix hearts missing on Spotify 1.2.96
+* Add one-click Last.fm connect, no manual md5
+* Retry and skip failed sync pages
+* Match badge size to Spotify text
+* Drop custom column and grid rewrites
+
 ### 1.2.2: 2025-09-22
 
 * Fix hearts not showing up with Spotify/Spicetify updates, avoid using obfuscated class names

@@ -1,95 +1,36 @@
 (function lastfmLoved() {
-    // Security note: This extension handles sensitive Last.fm API credentials.
-    // Console logs are minimized and never expose API keys, session keys, or secrets.
-    // Only boolean flags (hasApiKey, hasSessionKey) and track/artist names are logged for debugging.
-
-    if (!Spicetify.Platform || !Spicetify.React || !Spicetify.ReactDOM) {
-        setTimeout(lastfmLoved, 100);
+    if (!Spicetify?.Platform || !Spicetify?.Menu || !Spicetify?.showNotification) {
+        setTimeout(lastfmLoved, 300);
         return;
     }
 
-    const { React, ReactDOM } = Spicetify;
-    const { useState, useEffect } = React;
-
-    let lastfmApiKey = '';
-    let lastfmUsername = '';
-    let lastfmSessionKey = '';
-    let lastfmSharedSecret = '';
-
     const CONFIG_KEY = 'lastfm-loved-config';
+    const DB_NAME = 'lastfm-loved';
+    const STORE = 'cache';
+    const CACHE_ID = 'library';
+    const API = 'https://ws.audioscrobbler.com/2.0/';
+    const AUTH_URL = 'https://www.last.fm/api/auth/';
 
-    // Global state management for heart synchronization
-    const heartComponents = new Set();
+    const PAGE_SIZE = 1000;
+    const REQUEST_SPACING_MS = 200;
+    const MAX_ATTEMPTS = 4;
+    const RETRY_BASE_MS = 600;
+    const MAX_SKIPPED_PAGES = 10;
+    const REPAINT_EVERY_PAGES = 10;
+    const FULL_SYNC_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+    const SCROBBLE_POLL_MS = 60 * 1000;
+    const LOVED_POLL_MS = 5 * 60 * 1000;
+    const AUTH_POLL_MS = 3000;
+    const AUTH_TIMEOUT_MS = 180 * 1000;
+    const SEP = '␟';
 
-    function registerHeartComponent(component) {
-        heartComponents.add(component);
-    }
+    let config = { apiKey: '', sharedSecret: '', username: '', sessionKey: '' };
 
-    function unregisterHeartComponent(component) {
-        heartComponents.delete(component);
-    }
-
-    function syncAllHearts(artist, track, newLovedStatus) {
-        const normalizedArtist = artist.toLowerCase().trim();
-        const normalizedTrack = track.toLowerCase().trim();
-
-        heartComponents.forEach(component => {
-            if (component.artist.toLowerCase().trim() === normalizedArtist &&
-                component.track.toLowerCase().trim() === normalizedTrack) {
-                component.updateLoved(newLovedStatus);
-            }
-        });
-    }
-
-    function loadConfig() {
-        const config = localStorage.getItem(CONFIG_KEY);
-        if (config) {
-            const parsed = JSON.parse(config);
-            lastfmApiKey = parsed.apiKey || '';
-            lastfmUsername = parsed.username || '';
-            lastfmSessionKey = parsed.sessionKey || '';
-            lastfmSharedSecret = parsed.sharedSecret || '';
-        }
-    }
-
-    function saveConfig() {
-        const config = {
-            apiKey: lastfmApiKey,
-            username: lastfmUsername,
-            sessionKey: lastfmSessionKey,
-            sharedSecret: lastfmSharedSecret
-        };
-        localStorage.setItem(CONFIG_KEY, JSON.stringify(config));
-    }
-
-    async function getLastfmLovedStatus(artist, track) {
-        if (!lastfmApiKey || !lastfmUsername) return null;
-
-        // Use original casing for API calls, normalize only for logging/comparison
-        const apiArtist = artist.trim();
-        const apiTrack = track.trim();
-        const normalizedArtist = artist.toLowerCase().trim();
-        const normalizedTrack = track.toLowerCase().trim();
-
-        // console.log(`Last.fm API Request - Artist: "${normalizedArtist}", Track: "${normalizedTrack}"`);
-
-        try {
-            const response = await fetch(
-                `https://ws.audioscrobbler.com/2.0/?method=track.getInfo&api_key=${lastfmApiKey}&artist=${encodeURIComponent(apiArtist)}&track=${encodeURIComponent(apiTrack)}&username=${lastfmUsername}&format=json`
-            );
-            const data = await response.json();
-
-            if (data.track && data.track.userloved) {
-                const loved = data.track.userloved === '1';
-                // Only log API results when there might be issues, not for every single request
-                // console.log(`Last.fm API Result - "${normalizedArtist} - ${normalizedTrack}" is ${loved ? 'LOVED' : 'NOT LOVED'}`);
-                return loved;
-            }
-        } catch (error) {
-            console.error('Error fetching Last.fm loved status:', error);
-        }
-        return null;
-    }
+    const plays = new Map();
+    const loved = new Set();
+    let lastScrobbleTs = 0;
+    let syncedAt = 0;
+    let syncing = false;
 
     async function md5(str) {
         // JavaScript MD5 implementation since Web Crypto API doesn't support MD5
@@ -247,1343 +188,539 @@
         return hex(md51(str));
     }
 
-    async function toggleLastfmLoved(artist, track, isLoved) {
-        if (!lastfmApiKey || !lastfmSessionKey || !lastfmSharedSecret) {
-            console.error('Missing Last.fm credentials for API call');
-            return false;
+    const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+    function loadConfig() {
+        try {
+            const raw = localStorage.getItem(CONFIG_KEY);
+            if (raw) {
+                Object.assign(config, JSON.parse(raw));
+            }
+        } catch (e) {
+            console.error('[lastfm] config unreadable', e);
+        }
+    }
+
+    function saveConfig() {
+        localStorage.setItem(CONFIG_KEY, JSON.stringify(config));
+    }
+
+    function configured() {
+        return !!(config.apiKey && config.username);
+    }
+
+    function canWrite() {
+        return !!(config.apiKey && config.sharedSecret && config.sessionKey);
+    }
+
+    function openDb() {
+        return new Promise((resolve, reject) => {
+            const req = indexedDB.open(DB_NAME, 1);
+            req.onupgradeneeded = () => req.result.createObjectStore(STORE);
+            req.onsuccess = () => resolve(req.result);
+            req.onerror = () => reject(req.error);
+        });
+    }
+
+    async function cacheRead() {
+        const db = await openDb();
+        return new Promise(resolve => {
+            const req = db.transaction(STORE, 'readonly').objectStore(STORE).get(CACHE_ID);
+            req.onsuccess = () => resolve(req.result || null);
+            req.onerror = () => resolve(null);
+        });
+    }
+
+    async function cacheWrite() {
+        const db = await openDb();
+        const payload = {
+            plays: [...plays],
+            loved: [...loved],
+            lastScrobbleTs,
+            syncedAt,
+            username: config.username
+        };
+        return new Promise(resolve => {
+            const tx = db.transaction(STORE, 'readwrite');
+            tx.objectStore(STORE).put(payload, CACHE_ID);
+            tx.oncomplete = () => resolve(true);
+            tx.onerror = () => resolve(false);
+        });
+    }
+
+    // Feat markers and punctuation differ between Spotify and Last.fm for the same track.
+    function norm(value) {
+        return (value || '')
+            .toLowerCase()
+            .replace(/[‘’‛]/g, "'")
+            .replace(/[“”]/g, '"')
+            .replace(/\s*[([][^)\]]*\b(feat|ft|featuring|with)\b[^)\]]*[)\]]/g, ' ')
+            .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+            .replace(/\s+/g, ' ')
+            .trim();
+    }
+
+    // Fallback only: "Song - 2011 Remaster" and "Song" are separate tracks on Last.fm.
+    function stripSuffix(title) {
+        return (title || '').replace(/\s+-\s+.*$/, '');
+    }
+
+    function makeKey(artist, title) {
+        return norm(artist) + SEP + norm(title);
+    }
+
+    function lookup(artist, title) {
+        const key = makeKey(artist, title);
+        if (plays.has(key) || loved.has(key)) {
+            return { key, plays: plays.get(key) || 0, loved: loved.has(key) };
         }
 
-        // Use original casing for API calls (Last.fm signature is case-sensitive)
-        // But normalize for internal comparison and sync
-        const apiArtist = artist.trim();
-        const apiTrack = track.trim();
-        const normalizedArtist = artist.toLowerCase().trim();
-        const normalizedTrack = track.toLowerCase().trim();
+        const fallback = makeKey(artist, stripSuffix(title));
+        if (fallback !== key && (plays.has(fallback) || loved.has(fallback))) {
+            return { key: fallback, plays: plays.get(fallback) || 0, loved: loved.has(fallback) };
+        }
 
-        const method = isLoved ? 'track.unlove' : 'track.love';
+        return { key, plays: 0, loved: false };
+    }
+
+    // 8 backend hiccup, 11/16 service down, 29 rate limited: all worth another go.
+    const RETRYABLE = new Set([8, 11, 16, 29]);
+
+    async function apiGet(params, attempts = MAX_ATTEMPTS) {
+        const query = new URLSearchParams({ ...params, api_key: config.apiKey, format: 'json' });
+
+        for (let attempt = 1; ; attempt++) {
+            let data;
+            try {
+                const res = await fetch(`${API}?${query}`);
+                data = await res.json();
+            } catch (e) {
+                if (attempt >= attempts) {
+                    throw e;
+                }
+                await sleep(RETRY_BASE_MS * 2 ** (attempt - 1));
+                continue;
+            }
+
+            if (!data.error) {
+                return data;
+            }
+            if (!RETRYABLE.has(data.error) || attempt >= attempts) {
+                throw new Error(`last.fm ${data.error}: ${data.message}`);
+            }
+            await sleep(RETRY_BASE_MS * 2 ** (attempt - 1));
+        }
+    }
+
+    async function apiWrite(method, params) {
+        const signed = { ...params, api_key: config.apiKey, method, sk: config.sessionKey };
+        const sigBase = Object.keys(signed).sort().map(k => k + signed[k]).join('') + config.sharedSecret;
+        const api_sig = await md5(unescape(encodeURIComponent(sigBase)));
+
+        const res = await fetch(API, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body: new URLSearchParams({ ...signed, api_sig, format: 'json' })
+        });
+        const data = await res.json();
+        if (data.error) {
+            throw new Error(`last.fm ${data.error}: ${data.message}`);
+        }
+        return data;
+    }
+
+    // A single bad page must not lose the other 80. Skip it and keep going.
+    async function fetchAllPages(method, extract) {
+        let page = 1;
+        let totalPages = 1;
+        let skipped = 0;
+
+        do {
+            try {
+                const data = await apiGet({ method, user: config.username, limit: PAGE_SIZE, page });
+                totalPages = extract(data, page);
+            } catch (e) {
+                skipped += 1;
+                console.error(`[lastfm] ${method} page ${page} skipped`, e.message);
+                if (skipped > MAX_SKIPPED_PAGES) {
+                    throw new Error(`${method}: ${skipped} pages failed, giving up`);
+                }
+            }
+
+            page += 1;
+            if (page <= totalPages) {
+                await sleep(REQUEST_SPACING_MS);
+            }
+        } while (page <= totalPages);
+
+        return skipped;
+    }
+
+    async function fullSync(reason) {
+        if (syncing || !configured()) {
+            return;
+        }
+        syncing = true;
 
         try {
-            // Create parameters for API signature - MUST use original casing
-            const params = {
-                api_key: lastfmApiKey,
-                artist: apiArtist,
-                method: method,
-                sk: lastfmSessionKey,
-                track: apiTrack
-            };
+            plays.clear();
+            loved.clear();
 
-            // Sort parameters alphabetically and create signature string
-            const sortedKeys = Object.keys(params).sort();
-            let sigString = '';
-            sortedKeys.forEach(key => {
-                // Don't URL encode in signature string - Last.fm expects raw values
-                sigString += key + params[key];
-            });
-            sigString += lastfmSharedSecret;
-
-            // Add debugging for signature generation
-            // console.log('Last.fm Signature Debug:', {
-            //     artist: apiArtist,
-            //     track: apiTrack,
-            //     method: method,
-            //     sortedKeys: sortedKeys,
-            //     sigStringLength: sigString.length,
-            //     // Show first 50 chars of signature string for debugging (before adding secret)
-            //     sigStringPreview: sigString.substring(0, sigString.length - lastfmSharedSecret.length).substring(0, 50) + '...',
-            //     artistByteLength: new TextEncoder().encode(apiArtist).length,
-            //     trackByteLength: new TextEncoder().encode(apiTrack).length,
-            //     // Don't log the actual signature string as it contains secrets
-            // });
-
-            // Generate MD5 signature with proper UTF-8 encoding
-            const utf8SigString = unescape(encodeURIComponent(sigString));
-            // console.log('UTF-8 Encoding Debug:', {
-            //     originalLength: sigString.length,
-            //     utf8Length: utf8SigString.length,
-            //     lengthDifference: utf8SigString.length - sigString.length
-            // });
-            const apiSig = await md5(utf8SigString);
-            params.api_sig = apiSig;
-            params.format = 'json';
-
-            // Log request details (without sensitive data)
-            // console.log('Last.fm API Request:', {
-            //     method: method,
-            //     artist: apiArtist,
-            //     track: apiTrack,
-            //     hasApiKey: !!params.api_key,
-            //     hasSessionKey: !!params.sk,
-            //     hasSignature: !!params.api_sig
-            // });
-
-            const response = await fetch(`https://ws.audioscrobbler.com/2.0/`, {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/x-www-form-urlencoded',
-                },
-                body: new URLSearchParams(params)
-            });
-
-            if (!response.ok) {
-                console.error('Last.fm API HTTP error:', response.status, response.statusText);
-
-                // Try to get more details about the error
-                try {
-                    const errorData = await response.json();
-                    console.error('Last.fm API error details:', errorData);
-                    if (errorData.error && errorData.message) {
-                        console.error(`Last.fm Error ${errorData.error}: ${errorData.message}`);
-                    }
-                } catch (parseError) {
-                    console.error('Could not parse error response');
+            const skippedPlays = await fetchAllPages('user.getTopTracks', (data, page) => {
+                const top = data.toptracks;
+                for (const track of top.track || []) {
+                    plays.set(makeKey(track.artist.name, track.name), Number(track.playcount) || 0);
                 }
-                return false;
-            }
+                if (page === 1) {
+                    Spicetify.showNotification(`Last.fm sync: ${top['@attr'].total} tracks (${reason})`);
+                }
+                if (page % REPAINT_EVERY_PAGES === 0) {
+                    repaint(true);
+                }
+                return Number(top['@attr'].totalPages) || 1;
+            });
 
-            const data = await response.json();
-            if (data.error) {
-                console.error('Last.fm API error:', data.error, data.message);
-                return false;
-            }
+            const skippedLoved = await fetchAllPages('user.getLovedTracks', data => {
+                const list = data.lovedtracks;
+                for (const track of list.track || []) {
+                    loved.add(makeKey(track.artist.name, track.name));
+                }
+                return Number(list['@attr'].totalPages) || 1;
+            });
 
-            // console.log('Last.fm API success:', data);
-            const newStatus = !isLoved;
-            // Use normalized names for internal sync (case-insensitive matching)
-            syncAllHearts(normalizedArtist, normalizedTrack, newStatus);
-            return true;
-        } catch (error) {
-            console.error('Error toggling Last.fm loved status:', error);
-            return false;
-        }
-    }
+            lastScrobbleTs = Math.floor(Date.now() / 1000);
+            syncedAt = Date.now();
+            await cacheWrite();
+            repaint(true);
 
-    function HeartIcon({ isLoved, onClick, loading, disabled }) {
-        const heartStyle = {
-            width: '16px',
-            height: '16px',
-            cursor: (loading || disabled) ? 'default' : 'pointer',
-            opacity: loading ? 0.5 : (disabled ? 0.3 : 1),
-            color: isLoved ? '#1ed760' : '#b3b3b3',
-            fill: isLoved ? 'currentColor' : 'none',
-            stroke: 'currentColor',
-            strokeWidth: '2',
-            transition: 'opacity 0.3s ease, color 0.3s ease',
-            pointerEvents: (loading || disabled) ? 'none' : 'auto'
-        };
-
-        const handleClick = (e) => {
-            // console.log('HeartIcon clicked, loading:', loading, 'disabled:', disabled);
-            if (loading || disabled) {
-                e.preventDefault();
-                e.stopPropagation();
-                return;
-            }
-            if (onClick) {
-                onClick(e);
-            }
-        };
-
-        return React.createElement(
-            'svg',
-            {
-                style: heartStyle,
-                onClick: handleClick,
-                viewBox: '0 0 24 24',
-                xmlns: 'http://www.w3.org/2000/svg'
-            },
-            React.createElement('path', {
-                d: 'M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z'
-            })
-        );
-    }
-
-    function LastfmLovedCell({ artist, track }) {
-        const [isLoved, setIsLoved] = useState(null);
-        const [loading, setLoading] = useState(false);
-        const [hasData, setHasData] = useState(false);
-
-        // Create component reference for global sync
-        const componentRef = React.useRef({
-            artist: artist,
-            track: track,
-            updateLoved: (newStatus) => {
-                // console.log(`Syncing heart for "${artist} - ${track}" to ${newStatus ? 'LOVED' : 'UNLOVED'}`);
-                setIsLoved(newStatus);
-            }
-        });
-
-        useEffect(() => {
-            // Register this component for global sync
-            componentRef.current.artist = artist;
-            componentRef.current.track = track;
-            registerHeartComponent(componentRef.current);
-
-            // console.log(`LastfmLovedCell useEffect - Artist: "${artist}", Track: "${track}"`);
-            if (artist && track) {
-                setLoading(true);
-                setIsLoved(null); // Reset state to prevent stale data
-                setHasData(false);
-                getLastfmLovedStatus(artist, track).then(loved => {
-                    // console.log(`LastfmLovedCell result for "${artist} - ${track}": ${loved}`);
-                    setIsLoved(loved);
-                    setHasData(loved !== null);
-                    setLoading(false);
-                }).catch(error => {
-                    console.error(`Error getting loved status for "${artist} - ${track}":`, error);
-                    setIsLoved(null);
-                    setHasData(false);
-                    setLoading(false);
-                });
-            }
-
-            // Cleanup function to unregister component
-            return () => {
-                unregisterHeartComponent(componentRef.current);
-            };
-        }, [artist, track]); // Re-run when artist or track changes
-
-        const handleClick = async () => {
-            // console.log(`Heart clicked for "${artist} - ${track}", current status: ${isLoved}, hasData: ${hasData}, loading: ${loading}`);
-
-            if (loading || isLoved === null || !hasData) {
-                // console.log(`Click ignored for "${artist} - ${track}" - not ready`);
-                return;
-            }
-
-            // console.log(`Toggling loved status for "${artist} - ${track}" from ${isLoved} to ${!isLoved}`);
-            setLoading(true);
-            const success = await toggleLastfmLoved(artist, track, isLoved);
-            if (success) {
-                // console.log(`Successfully toggled "${artist} - ${track}" - sync will handle state update`);
-                // Don't update local state - let global sync handle it
-            } else {
-                // console.log(`Failed to toggle loved status for "${artist} - ${track}"`);
-            }
-            setLoading(false);
-        };
-
-        const containerStyle = {
-            boxSizing: 'border-box',
-            WebkitTapHighlightColor: 'transparent',
-            backgroundColor: 'transparent',
-            border: '0px',
-            borderRadius: 'var(--encore-button-corner-radius, 9999px)',
-            cursor: 'pointer',
-            textAlign: 'center',
-            textDecoration: 'none',
-            touchAction: 'manipulation',
-            transitionDuration: 'var(--shortest-3)',
-            transitionTimingFunction: 'var(--productive)',
-            userSelect: 'none',
-            verticalAlign: 'middle',
-            willChange: 'transform',
-            color: 'var(--text-bright-accent, #107434)',
-            minInlineSize: '0px',
-            minBlockSize: 'var(--encore-control-size-smaller, 32px)',
-            paddingBlock: 'var(--encore-spacing-tighter-2, 8px)',
-            paddingInline: '0px',
-            display: 'inline-flex',
-            gap: 'var(--encore-spacing-tighter-2)',
-            WebkitBoxAlign: 'center',
-            alignItems: 'center',
-            WebkitBoxPack: 'center',
-            transitionProperty: 'color, transform',
-            opacity: hasData ? 1 : 0.3,
-            transition: 'opacity 0.3s ease'
-        };
-
-        if (loading) {
-            return React.createElement(
-                'div',
-                { style: containerStyle },
-                React.createElement('div', {
-                    style: {
-                        width: '16px',
-                        height: '16px',
-                        border: '2px solid #b3b3b3',
-                        borderTop: '2px solid #1ed760',
-                        borderRadius: '50%',
-                        animation: 'spin 1s linear infinite'
-                    }
-                })
+            const skipped = skippedPlays + skippedLoved;
+            Spicetify.showNotification(
+                `Last.fm ready: ${plays.size} tracks, ${loved.size} loved${skipped ? `, ${skipped} pages skipped` : ''}`
             );
+        } catch (e) {
+            console.error('[lastfm] full sync failed', e);
+            Spicetify.showNotification(`Last.fm sync failed: ${e.message}`, true);
+        } finally {
+            syncing = false;
         }
-
-        return React.createElement(
-            'div',
-            { style: containerStyle },
-            React.createElement(HeartIcon, {
-                isLoved: isLoved || false,
-                onClick: hasData ? handleClick : undefined,
-                loading: loading,
-                disabled: !hasData
-            })
-        );
     }
 
-    function addSideNavHeart() {
-        const sideNavNowPlaying = document.querySelector('.main-nowPlayingView-contextItemInfo');
-        if (!sideNavNowPlaying) {
-            // console.log('[LastFM Debug] Side nav now playing not found - selector: .main-nowPlayingView-contextItemInfo');
-            return; // No side nav now playing
-        }
-
-        const existingHeart = sideNavNowPlaying.parentNode.querySelector('.lastfm-loved-sidenav');
-
-        // Extract track and artist info from side nav now playing
-        const trackLink = sideNavNowPlaying.querySelector('.main-trackInfo-name a');
-        const artistLinks = sideNavNowPlaying.querySelectorAll('.main-trackInfo-artists a');
-
-        if (!trackLink || !artistLinks.length) {
-            // console.log('Last.fm Loved Extension: Could not find track/artist in side nav now playing');
+    async function scrobbleDelta() {
+        if (syncing || !configured() || !lastScrobbleTs) {
             return;
         }
 
-        const trackName = trackLink.textContent.trim();
-        // Get the first artist (main artist)
-        const artistName = artistLinks[0].textContent.trim();
+        try {
+            const data = await apiGet({
+                method: 'user.getRecentTracks',
+                user: config.username,
+                limit: 200,
+                from: lastScrobbleTs + 1
+            });
 
-        // console.log(`SIDE_NAV - Track: "${trackName}", Artist: "${artistName}"`);
+            const tracks = data.recenttracks?.track || [];
+            let newest = lastScrobbleTs;
+            let changed = false;
 
-        // If we already have a heart, check if it's for the same track
-        if (existingHeart) {
-            const currentTrack = existingHeart.getAttribute('data-track');
-            const currentArtist = existingHeart.getAttribute('data-artist');
-
-            if (currentTrack === trackName && currentArtist === artistName) {
-                // console.log('SIDE_NAV: Heart already exists for current track');
-                return; // Same track, keep existing heart
-            } else {
-                // console.log('SIDE_NAV: Track changed, updating heart');
-                // Track changed, update the component with new props
-                ReactDOM.render(
-                    React.createElement(LastfmLovedCell, {
-                        artist: artistName,
-                        track: trackName,
-                        key: `${artistName}-${trackName}`
-                    }),
-                    existingHeart
-                );
-                existingHeart.setAttribute('data-track', trackName);
-                existingHeart.setAttribute('data-artist', artistName);
-                return;
-            }
-        }
-
-        // console.log(`Last.fm Loved Extension: Adding heart for side nav now playing: ${artistName} - ${trackName}`);
-
-        // Find the button area using stable selectors (avoid obfuscated class names)
-        let buttonArea = null;
-
-        // Look for semantic class names first
-        buttonArea = sideNavNowPlaying.querySelector('.main-nowPlayingView-buttons, [class*="button"]');
-
-        if (!buttonArea) {
-            // Look for any container with buttons in the side nav
-            const containers = sideNavNowPlaying.querySelectorAll('div');
-            for (let container of containers) {
-                const buttons = container.querySelectorAll('button');
-                if (buttons.length > 0 && !container.querySelector('.lastfm-loved-sidenav')) {
-                    buttonArea = container;
-                    break;
+            for (const track of tracks) {
+                if (track['@attr']?.nowplaying || !track.date) {
+                    continue;
                 }
+                const key = makeKey(track.artist['#text'] || track.artist.name, track.name);
+                plays.set(key, (plays.get(key) || 0) + 1);
+                newest = Math.max(newest, Number(track.date.uts) || 0);
+                changed = true;
             }
-        }
 
-        if (!buttonArea) {
-            // Fallback: create our own button container
-            buttonArea = document.createElement('div');
-            buttonArea.style.cssText = 'display: flex; align-items: center; gap: 8px;';
-            sideNavNowPlaying.appendChild(buttonArea);
-        }
-
-        if (!buttonArea) {
-            // console.log('[LastFM Debug] Side nav button area not found with any selector');
-        }
-
-        if (buttonArea) {
-            // Create heart container as a button to match other buttons
-            const heartButton = document.createElement('button');
-            heartButton.className = 'lastfm-loved-sidenav Button-buttonTertiary-medium-iconOnly-useBrowserDefaultFocusStyle-condensed';
-            heartButton.setAttribute('aria-label', 'Toggle Last.fm loved');
-            heartButton.setAttribute('data-encore-id', 'buttonTertiary');
-            heartButton.setAttribute('data-track', trackName);
-            heartButton.setAttribute('data-artist', artistName);
-            heartButton.style.cssText = `
-                background: none;
-                border: 0;
-                margin-right: 0;
-                margin-left: 12px;
-                padding: 0;
-            `;
-
-            // Render React component directly in the button
-            ReactDOM.render(
-                React.createElement(LastfmLovedCell, {
-                    artist: artistName,
-                    track: trackName,
-                    key: `${artistName}-${trackName}`
-                }),
-                heartButton
-            );
-
-            // Insert before the existing button area
-            buttonArea.parentNode.insertBefore(heartButton, buttonArea);
-            // console.log('Last.fm Loved Extension: Heart added to side nav');
+            if (changed) {
+                lastScrobbleTs = newest;
+                await cacheWrite();
+                repaint(true);
+            }
+        } catch (e) {
+            console.error('[lastfm] scrobble delta failed', e);
         }
     }
 
-    function addNowPlayingHeart() {
-        const nowPlayingWidget = document.querySelector('[data-testid="now-playing-widget"]');
-        if (!nowPlayingWidget) {
-            // console.log('[LastFM Debug] Now playing widget not found - selector: [data-testid="now-playing-widget"]');
-            return; // No now playing widget
-        }
-
-        const existingHeart = nowPlayingWidget.querySelector('.lastfm-loved-nowplaying');
-
-        // Extract track and artist info from now playing
-        const trackLink = nowPlayingWidget.querySelector('.main-trackInfo-name a');
-        const artistLink = nowPlayingWidget.querySelector('.main-trackInfo-artists a');
-
-        if (!trackLink || !artistLink) {
-            // console.log('Last.fm Loved Extension: Could not find track/artist in now playing');
+    async function lovedDelta() {
+        if (syncing || !configured()) {
             return;
         }
 
-        const trackName = trackLink.textContent.trim();
-        const artistName = artistLink.textContent.trim();
+        try {
+            const data = await apiGet({ method: 'user.getLovedTracks', user: config.username, limit: 200, page: 1 });
+            let changed = false;
 
-        // console.log(`NOW_PLAYING - Track: "${trackName}", Artist: "${artistName}"`);
+            for (const track of data.lovedtracks?.track || []) {
+                const key = makeKey(track.artist.name, track.name);
+                if (!loved.has(key)) {
+                    loved.add(key);
+                    changed = true;
+                }
+            }
 
-        // If we already have a heart, check if it's for the same track
-        if (existingHeart) {
-            const currentTrack = existingHeart.getAttribute('data-track');
-            const currentArtist = existingHeart.getAttribute('data-artist');
+            if (changed) {
+                await cacheWrite();
+                repaint(true);
+            }
+        } catch (e) {
+            console.error('[lastfm] loved delta failed', e);
+        }
+    }
 
-            if (currentTrack === trackName && currentArtist === artistName) {
-                // console.log('NOW_PLAYING: Heart already exists for current track');
-                return; // Same track, keep existing heart
+    async function toggleLove(artist, title, badge) {
+        if (!canWrite()) {
+            Spicetify.showNotification('Last.fm not connected, open the config first', true);
+            return;
+        }
+
+        const state = lookup(artist, title);
+        const method = state.loved ? 'track.unlove' : 'track.love';
+        badge.dataset.busy = '1';
+
+        try {
+            await apiWrite(method, { artist: artist.trim(), track: title.trim() });
+            if (state.loved) {
+                loved.delete(state.key);
             } else {
-                // console.log('NOW_PLAYING: Track changed, updating heart');
-                // Track changed, update the component with new props
-                ReactDOM.render(
-                    React.createElement(LastfmLovedCell, {
-                        artist: artistName,
-                        track: trackName,
-                        key: `${artistName}-${trackName}`
-                    }),
-                    existingHeart
-                );
-                existingHeart.setAttribute('data-track', trackName);
-                existingHeart.setAttribute('data-artist', artistName);
-                return;
+                loved.add(state.key);
             }
-        }
-
-        // console.log(`Last.fm Loved Extension: Adding heart for now playing: ${artistName} - ${trackName}`);
-
-        // Find the button area using only stable selectors
-        let buttonArea = null;
-
-        // Find the track info container using stable class name
-        const trackInfo = nowPlayingWidget.querySelector('.main-nowPlayingWidget-trackInfo');
-
-        if (trackInfo) {
-            // Look for the next sibling that contains buttons (should be the control area)
-            let sibling = trackInfo.nextElementSibling;
-            while (sibling) {
-                // Check if this sibling has buttons
-                const buttons = sibling.querySelectorAll('button');
-                if (buttons.length > 0) {
-                    buttonArea = sibling;
-                    break;
-                }
-                sibling = sibling.nextElementSibling;
-            }
-        }
-
-        if (!buttonArea) {
-            // Fallback: look for any div that contains buttons and comes after track info
-            const trackInfoElements = nowPlayingWidget.querySelectorAll('.main-nowPlayingWidget-trackInfo, .main-trackInfo-container');
-            if (trackInfoElements.length > 0) {
-                const trackInfoElement = trackInfoElements[0];
-                // Find all divs after track info
-                let sibling = trackInfoElement.nextElementSibling;
-                while (sibling) {
-                    if (sibling.tagName === 'DIV') {
-                        const buttons = sibling.querySelectorAll('button');
-                        if (buttons.length > 0 && !sibling.querySelector('.lastfm-loved-nowplaying')) {
-                            buttonArea = sibling;
-                            break;
-                        }
-                    }
-                    sibling = sibling.nextElementSibling;
-                }
-            }
-        }
-
-        if (!buttonArea) {
-            // console.log('[LastFM Debug] Now playing button area not found with any selector');
-        }
-
-        if (buttonArea) {
-            // Create heart container
-            const heartContainer = document.createElement('div');
-            heartContainer.className = 'lastfm-loved-nowplaying';
-            heartContainer.setAttribute('data-track', trackName);
-            heartContainer.setAttribute('data-artist', artistName);
-
-            // Render React component
-            ReactDOM.render(
-                React.createElement(LastfmLovedCell, {
-                    artist: artistName,
-                    track: trackName,
-                    key: `${artistName}-${trackName}`
-                }),
-                heartContainer
-            );
-
-            // Insert before the existing buttons
-            buttonArea.insertBefore(heartContainer, buttonArea.firstChild);
-            // console.log('Last.fm Loved Extension: Heart added to now playing');
+            await cacheWrite();
+            repaint(true);
+        } catch (e) {
+            console.error('[lastfm] love toggle failed', e);
+            Spicetify.showNotification(`Last.fm: ${e.message}`, true);
+        } finally {
+            delete badge.dataset.busy;
         }
     }
 
-    function addLovedColumn() {
-        // Find all tracklist views
-        const tracklists = document.querySelectorAll('.main-trackList-trackList.main-trackList-indexable');
-
-        // Also check for tracklists without the indexable class (Popular section might not have it)
-        const allTracklists = document.querySelectorAll('.main-trackList-trackList');
-
-        // Process all tracklists (both indexable and non-indexable)
-        allTracklists.forEach(tracklist => {
-            // Add header if not already present
-            const headerRow = tracklist.querySelector('.main-trackList-trackListHeaderRow');
-
-            // Check for Date added column - needs to be available throughout the function
-            let hasDateAddedColumn = false;
-            if (headerRow) {
-                const headers = Array.from(headerRow.querySelectorAll('[role="columnheader"]'));
-
-                hasDateAddedColumn = headers.some(header =>
-                    header.textContent?.toLowerCase().includes('date added'));
-
-                const isViewWithoutHeaders = !hasDateAddedColumn;
-
-                // Remove existing headers from views that shouldn't have them
-                if (isViewWithoutHeaders) {
-                    const existingHeader = headerRow.querySelector('.lastfm-loved-header');
-                    if (existingHeader) {
-                        existingHeader.remove();
-                    }
-                    // Don't return here - continue processing rows for heart functionality
-                }
-            }
-
-            if (headerRow && !headerRow.querySelector('.lastfm-loved-header')) {
-                // Detect if sort-play extension is present
-                const hasSortPlayExtension = headerRow.querySelector('.sort-play-column') !== null;
-
-                // Update aria-colcount based on presence of sort-play extension
-                const tracklistContainer = tracklist.closest('.main-trackList-trackList');
-                if (tracklistContainer) {
-                    const newColCount = hasSortPlayExtension ? '7' : '6';
-                    tracklistContainer.setAttribute('aria-colcount', newColCount);
-                }
-
-                // Modify the grid template to add space for our column
-                const currentGridTemplate = headerRow.style.gridTemplateColumns;
-
-                // Detection for views that should use playlist-style column layout
-                const isPlaylistView = hasDateAddedColumn;
-
-                // Set grid templates based on view type
-                if (isPlaylistView) {
-                    // Playlist views have Date Added column
-                    // Always use the same grid template for playlist views regardless of sort-play
-                    headerRow.style.setProperty('grid-template-columns', '16px 5fr 3fr 2fr 2fr minmax(120px, 1fr)', 'important');
-                }
-
-                // Add headers to both playlist views AND other views with proper track structures
-                const shouldAddHeader = isPlaylistView || (headerRow.querySelectorAll('[role="columnheader"]').length >= 3);
-                // console.log(`[LastFM Debug] Header logic - isPlaylistView: ${isPlaylistView}, headerCount: ${headerRow.querySelectorAll('[role="columnheader"]').length}, shouldAddHeader: ${shouldAddHeader}`);
-
-                if (shouldAddHeader) {
-                    // Playlist view only: Choose insertion method based on sort-play presence
-                    if (hasSortPlayExtension) {
-                        // Use the original method: insert before sort-play column
-                        const insertTarget = headerRow.querySelector('.sort-play-column');
-                        if (insertTarget) {
-                    const headerCell = document.createElement('div');
-                    headerCell.className = 'lastfm-loved-header main-trackList-rowSectionVariable';
-                    headerCell.setAttribute('role', 'columnheader');
-                    headerCell.setAttribute('aria-colindex', '5');
-                    headerCell.setAttribute('aria-sort', 'none');
-                    headerCell.setAttribute('tabindex', '-1');
-                    headerCell.style.cssText = `
-                        display: flex;
-                        justify-content: center;
-                        align-items: center;
-                    `;
-
-                    // Match the structure of other headers exactly
-                    const headerWrapper = document.createElement('div');
-                    const headerButton = document.createElement('button');
-                    headerButton.className = 'main-trackList-column main-trackList-sortable';
-                    headerButton.setAttribute('tabindex', '-1');
-                    headerButton.style.cssText = `
-                        background: none;
-                        border: none;
-                        color: inherit;
-                        cursor: default;
-                        padding: 0;
-                        width: 100%;
-                        display: flex;
-                        justify-content: center;
-                        align-items: center;
-                    `;
-
-                    const headerSpan = document.createElement('span');
-                    headerSpan.className = 'e-9890-text encore-text-body-small standalone-ellipsis-one-line';
-                    headerSpan.setAttribute('data-encore-id', 'text');
-                    headerSpan.textContent = 'Last.fm loved';
-
-                    headerButton.appendChild(headerSpan);
-                    headerWrapper.appendChild(headerButton);
-                    headerCell.appendChild(headerWrapper);
-
-                    // Add a simple divider element
-                    const divider = document.createElement('div');
-                    divider.style.cssText = 'border-right: 1px solid var(--border-subdued); height: 16px; margin-left: auto;';
-                    headerCell.appendChild(divider);
-
-                            // Insert before sort-play column
-                            headerRow.insertBefore(headerCell, insertTarget);
-
-                            // Update aria-colindex for sort-play and duration columns
-                            insertTarget.setAttribute('aria-colindex', '6');
-                            const durationColumn = headerRow.querySelector('.main-trackList-rowSectionEnd');
-                            if (durationColumn) {
-                                durationColumn.setAttribute('aria-colindex', '7');
-                            }
-                        }
-                    } else {
-                        // Use the new method: insert after Date added column
-                        let dateAddedColumn = null;
-                        const columns = headerRow.querySelectorAll('[role="columnheader"]');
-                        
-                        // Find Date added column
-                        for (const column of columns) {
-                            if (column.getAttribute('aria-colindex') === '4') {
-                                dateAddedColumn = column;
-                                break;
-                            }
-                        }
-
-                        if (dateAddedColumn) {
-                            // Create header cell for this method too
-                            const headerCell = document.createElement('div');
-                            headerCell.className = 'lastfm-loved-header main-trackList-rowSectionVariable';
-                            headerCell.setAttribute('role', 'columnheader');
-                            headerCell.setAttribute('aria-colindex', '5');
-                            headerCell.setAttribute('aria-sort', 'none');
-                            headerCell.setAttribute('tabindex', '-1');
-                            headerCell.style.cssText = `
-                                display: flex;
-                                justify-content: center;
-                                align-items: center;
-                            `;
-
-                            // Match the structure of other headers exactly
-                            const headerWrapper = document.createElement('div');
-                            const headerButton = document.createElement('button');
-                            headerButton.className = 'main-trackList-column main-trackList-sortable';
-                            headerButton.setAttribute('tabindex', '-1');
-                            headerButton.style.cssText = `
-                                background: none;
-                                border: none;
-                                color: inherit;
-                                cursor: default;
-                                padding: 0;
-                                width: 100%;
-                                display: flex;
-                                justify-content: center;
-                                align-items: center;
-                            `;
-
-                            const headerSpan = document.createElement('span');
-                            headerSpan.className = 'e-9890-text encore-text-body-small standalone-ellipsis-one-line';
-                            headerSpan.setAttribute('data-encore-id', 'text');
-                            headerSpan.textContent = 'Last.fm loved';
-
-                            headerButton.appendChild(headerSpan);
-                            headerWrapper.appendChild(headerButton);
-                            headerCell.appendChild(headerWrapper);
-
-                            // Add a simple divider element
-                            const divider = document.createElement('div');
-                            divider.style.cssText = 'border-right: 1px solid var(--border-subdued); height: 16px; margin-left: auto;';
-                            headerCell.appendChild(divider);
-
-                            // Insert directly after Date added column
-                            dateAddedColumn.insertAdjacentElement('afterend', headerCell);
-
-                            // Update aria-colindex for Duration column (now becomes column 6)
-                            const durationColumn = headerRow.querySelector('.main-trackList-rowSectionEnd');
-                            if (durationColumn) {
-                                durationColumn.setAttribute('aria-colindex', '6');
-                            }
-                        }
-                    }
-                } else if (!isPlaylistView && shouldAddHeader) {
-                    // console.log(`[LastFM Debug] Processing non-playlist header - isPlaylistView: ${isPlaylistView}, shouldAddHeader: ${shouldAddHeader}`);
-                    // Non-playlist views (album, artist): Add header as 2nd-to-last column
-                    const durationColumn = headerRow.querySelector('.main-trackList-rowSectionEnd');
-                    // console.log(`[LastFM Debug] Duration column found: ${!!durationColumn}`);
-                    if (durationColumn) {
-                        // Create header cell for non-playlist views
-                        const headerCell = document.createElement('div');
-                        headerCell.className = 'lastfm-loved-header main-trackList-rowSectionVariable';
-                        headerCell.setAttribute('role', 'columnheader');
-                        headerCell.setAttribute('aria-sort', 'none');
-                        headerCell.setAttribute('tabindex', '-1');
-                        headerCell.style.cssText = `
-                            display: flex;
-                            justify-content: center;
-                            align-items: center;
-                            padding: 0 8px;
-                        `;
-
-                        // Match the structure of other headers exactly
-                        const headerWrapper = document.createElement('div');
-                        const headerButton = document.createElement('button');
-                        headerButton.className = 'main-trackList-column main-trackList-sortable';
-                        headerButton.setAttribute('type', 'button');
-                        headerButton.style.cssText = `
-                            border: none;
-                            background: transparent;
-                            color: var(--text-subdued);
-                            cursor: default;
-                            padding: 0;
-                            width: 100%;
-                            display: flex;
-                            justify-content: center;
-                            align-items: center;
-                        `;
-
-                        const headerSpan = document.createElement('span');
-                        headerSpan.className = 'e-9890-text encore-text-body-small standalone-ellipsis-one-line';
-                        headerSpan.setAttribute('data-encore-id', 'text');
-                        headerSpan.textContent = 'Last.fm loved';
-
-                        headerButton.appendChild(headerSpan);
-                        headerWrapper.appendChild(headerButton);
-                        headerCell.appendChild(headerWrapper);
-
-                        // Insert before the duration column to make it 2nd-to-last
-                        headerRow.insertBefore(headerCell, durationColumn);
-
-                        // Apply correct grid template for album view
-                        headerRow.style.setProperty('grid-template-columns', '16px 6fr 3fr 3fr', 'important');
-                        // console.log(`[LastFM Debug] Set album header grid to: ${headerRow.style.gridTemplateColumns}`);
-                    }
-                }
-
-                if (shouldAddHeader) {
-                    // Header added successfully
-                }
-
-                // Apply grid template for non-playlist views even if header already exists
-                if (!isPlaylistView && shouldAddHeader && headerRow) {
-                    // console.log(`[LastFM Debug] Applying grid template to album header (existing header found)`);
-                    headerRow.style.setProperty('grid-template-columns', '16px 6fr 3fr 3fr', 'important');
-                    // console.log(`[LastFM Debug] Album header grid applied: ${headerRow.style.gridTemplateColumns}`);
-                }
-            }
-
-            // Find all track rows in this tracklist
-            const trackRows = tracklist.querySelectorAll('[role="row"] .main-trackList-trackListRow');
-            // Also try alternative selector for Popular section
-            const alternativeRows = tracklist.querySelectorAll('.main-trackList-trackListRow');
-            // Use whichever selector found more rows
-            const rowsToProcess = trackRows.length > 0 ? trackRows : alternativeRows;
-
-            let heartsAdded = 0;
-            rowsToProcess.forEach((row, index) => {
-                if (row.querySelector('.lastfm-loved-cell') || row.getAttribute('data-lastfm-heart-added') === 'true') {
-                    return; // Already has our heart
-                }
-
-                // Modify the grid template for this row to match header (playlist views only)
-                const currentGridTemplate = row.style.gridTemplateColumns;
-                const headerRow = tracklist.querySelector('.main-trackList-trackListHeaderRow');
-                // Detection for views that should NOT have headers added
-                // Look for "Date added" column text - only playlist views have this
-                const hasDateAddedColumn = headerRow ? Array.from(headerRow.querySelectorAll('[role="columnheader"]')).some(header => 
-                    header.textContent?.toLowerCase().includes('date added')) : false;
-                
-                const isViewWithoutHeaders = !hasDateAddedColumn;
-
-                // Detection for views that should use playlist-style column layout
-                const isPlaylistView = hasDateAddedColumn;
-                const hasSortPlayExtension = headerRow && headerRow.querySelector('.sort-play-column') !== null;
-
-                
-                // Only modify grid templates for playlist views that will get headers
-                if (isPlaylistView) {
-                    // Always use the same grid template for playlist views regardless of sort-play
-                    row.style.setProperty('grid-template-columns', '16px 5fr 3fr 2fr 2fr minmax(120px, 1fr)', 'important');
-                } else {
-                    // Album/Artist views - 4-column layout
-                    row.style.setProperty('grid-template-columns', '16px 6fr 3fr 3fr', 'important');
-                }
-
-                // Extract track and artist info from play button aria-label (most reliable method)
-                const playButton = row.querySelector('.main-trackList-rowImagePlayButton');
-                let trackName, artistName;
-
-                if (playButton && playButton.getAttribute('aria-label')) {
-                    const ariaLabel = playButton.getAttribute('aria-label');
-                    // Parse "Play [Track] by [Artist]" format
-                    const playMatch = ariaLabel.match(/^Play (.+) by (.+)$/);
-                    if (playMatch) {
-                        trackName = playMatch[1].trim();
-                        artistName = playMatch[2].trim();
-                        // console.log(`[LastFM Debug] Row ${index} extracted from aria-label: "${trackName}" by "${artistName}"`);
-                    } else {
-                        // console.log(`[LastFM Debug] Row ${index} aria-label format not recognized:`, ariaLabel);
-                        return;
-                    }
-                } else {
-                    // console.log(`[LastFM Debug] Row ${index} no play button aria-label found, skipping`);
-                    return;
-                }
-
-                // Check if this is a regular track list with artist links - try multiple selectors
-                let artistLink = row.querySelector('a[href*="/artist/"]');
-
-                if (!artistLink) {
-                    // Try alternative patterns for artist links
-                    artistLink = row.querySelector('.main-trackInfo-artists a, [class*="artist"] a, [data-testid*="artist"] a');
-                }
-
-                // console.log(`[LastFM Debug] Row ${index} artistLink found:`, !!artistLink);
-
-                if (artistLink) {
-                    // Regular track list with artist link
-                    artistName = artistLink.textContent?.trim();
-                    // console.log(`[LastFM Debug] Row ${index} artist from link:`, artistName);
-                } else {
-                    // Popular section - extract artist name from play button aria-label
-                    const playButton = row.querySelector('.main-trackList-rowImagePlayButton');
-                    if (playButton && playButton.getAttribute('aria-label')) {
-                        const ariaLabel = playButton.getAttribute('aria-label');
-                        // Parse "Play [Track] by [Artist]" format
-                        const byMatch = ariaLabel.match(/^Play .+ by (.+)$/);
-                        if (byMatch) {
-                            artistName = byMatch[1];
-                        }
-                    }
-
-                    // Fallback: get from page header if aria-label parsing fails
-                    if (!artistName) {
-                        const artistHeader = document.querySelector('.main-entityHeader-titleText');
-                        const artistTitle = document.querySelector('[data-testid="entityTitle"]');
-                        const pageTitle = document.querySelector('h1[data-encore-id="text"]');
-
-                        if (artistHeader) {
-                            artistName = artistHeader.textContent;
-                        } else if (artistTitle) {
-                            artistName = artistTitle.textContent;
-                        } else if (pageTitle && pageTitle.textContent !== 'Your Library') {
-                            artistName = pageTitle.textContent;
-                        }
-                    }
-                }
-
-                if (!artistName) {
-                    // console.log(`[LastFM Debug] Row ${index} missing artist info, skipping`);
-                    return;
-                }
-
-                if (!trackName) {
-                    // console.log(`[LastFM Debug] Row ${index} missing track info, skipping`);
-                    return;
-                }
-
-                // console.log(`[LastFM Debug] Row ${index} found track: "${trackName}" by "${artistName}"`);
-
-                // console.log(`Last.fm Loved Extension: Row ${index} - Track: "${trackName}", Artist: "${artistName}"`);
-
-                // console.log(`TRACKLIST - Track: "${trackName}", Artist: "${artistName}"`);
-                // console.log(`Last.fm Loved Extension: Adding heart for ${artistName} - ${trackName}`);
-
-                // Handle Popular section (no headers, different structure)
-                const isPopularSection = !tracklist.querySelector('.main-trackList-trackListHeaderRow');
-
-                // console.log(`[LastFM Debug] Row ${index} - isPopularSection: ${isPopularSection}`);
-
-                if (isPopularSection) {
-                    // console.log(`[LastFM Debug] Row ${index} - trying popular section insertion`);
-                    // For Popular section, add heart between play count and add to playlist button
-                    const endSection = row.querySelector('.main-trackList-rowSectionEnd');
-                    const addToPlaylistButton = endSection?.querySelector('.main-trackList-curationButton');
-
-                    // console.log(`[LastFM Debug] Row ${index} popular - endSection: ${!!endSection}, addToPlaylistButton: ${!!addToPlaylistButton}`);
-
-                    if (endSection && addToPlaylistButton) {
-                        // Create heart container for Popular section
-                        const heartContainer = document.createElement('div');
-                        heartContainer.className = 'lastfm-loved-cell';
-                        heartContainer.style.cssText = `
-                            display: flex;
-                            align-items: center;
-                            justify-content: center;
-                            margin-right: 20px;
-                            margin-left: 0;
-                        `;
-
-                        // Render React component
-                        ReactDOM.render(
-                            React.createElement(LastfmLovedCell, {
-                                artist: artistName,
-                                track: trackName
-                            }),
-                            heartContainer
-                        );
-
-                        // Insert before the add to playlist button
-                        endSection.insertBefore(heartContainer, addToPlaylistButton);
-
-                        // Mark the row as processed to prevent future processing
-                        row.setAttribute('data-lastfm-heart-added', 'true');
-                        heartsAdded++;
-
-                        // console.log(`[LastFM Debug] Heart added to popular section ${index}: ${trackName} by ${artistName}`);
-                    } else {
-                        // Try alternative approach - look for play count column and add after it
-                        const playCountElement = row.querySelector('.main-trackList-rowPlayCount');
-                        const variableSection = row.querySelector('.main-trackList-rowSectionVariable');
-
-                        // console.log(`[LastFM Debug] Row ${index} popular fallback - playCountElement: ${!!playCountElement}, variableSection: ${!!variableSection}`);
-
-                        if (playCountElement && variableSection) {
-                            // Create heart container for Popular section
-                            const heartContainer = document.createElement('div');
-                            heartContainer.className = 'lastfm-loved-cell';
-                            heartContainer.style.cssText = `
-                                display: flex;
-                                align-items: center;
-                                justify-content: center;
-                                margin-left: 0;
-                                margin-right: 20px;
-                            `;
-
-                            // Render React component
-                            ReactDOM.render(
-                                React.createElement(LastfmLovedCell, {
-                                    artist: artistName,
-                                    track: trackName
-                                }),
-                                heartContainer
-                            );
-
-                            // Add heart after the play count in the variable section
-                            variableSection.appendChild(heartContainer);
-
-                            // Mark the row as processed to prevent future processing
-                            row.setAttribute('data-lastfm-heart-added', 'true');
-                            heartsAdded++;
-
-                            // console.log(`[LastFM Debug] Heart added to popular section (fallback) ${index}: ${trackName} by ${artistName}`);
-                        }
-                    }
-                } else {
-                    // console.log(`[LastFM Debug] Row ${index} - trying regular tracklist insertion`);
-                    // Original logic for regular track lists with headers
-
-                    // Check if this is an album view or playlist view
-                    const headerRow = tracklist.querySelector('.main-trackList-trackListHeaderRow');
-                    // Detection for views that should NOT have headers added
-                    // Look for "Date added" column text - only playlist views have this
-                    const hasDateAddedColumn = headerRow ? Array.from(headerRow.querySelectorAll('[role="columnheader"]')).some(header => 
-                        header.textContent?.toLowerCase().includes('date added')) : false;
-                    
-                    const isViewWithoutHeaders = !hasDateAddedColumn;
-
-                    // Detection for views that should use playlist-style column layout
-                    const isPlaylistView = hasDateAddedColumn;
-
-                    // console.log(`[LastFM Debug] Row ${index} - isPlaylistView: ${isPlaylistView}`);
-
-                    if (isPlaylistView) {
-                        // console.log(`[LastFM Debug] Row ${index} - trying playlist view insertion`);
-                        // Playlist view only: Choose insertion method based on sort-play presence
-                        const hasSortPlayExtension = row.querySelector('.sort-play-column') !== null;
-                        
-                        if (hasSortPlayExtension) {
-                            // Use the original method: insert before sort-play column
-                            const insertTarget = row.querySelector('.sort-play-column');
-                            if (insertTarget) {
-                        // Create heart container as a proper column cell
-                        const heartContainer = document.createElement('div');
-                        heartContainer.className = 'lastfm-loved-cell main-trackList-rowSectionVariable';
-                        heartContainer.setAttribute('role', 'gridcell');
-                        heartContainer.setAttribute('aria-colindex', '5');
-                        heartContainer.style.cssText = `
-                            display: flex;
-                            align-items: center;
-                            justify-content: center;
-                            padding: 0 8px;
-                        `;
-
-                        // Render React component
-                        ReactDOM.render(
-                            React.createElement(LastfmLovedCell, {
-                                artist: artistName,
-                                track: trackName
-                            }),
-                            heartContainer
-                        );
-
-                                // Insert before sort-play column
-                                row.insertBefore(heartContainer, insertTarget);
-
-                                // Apply the same grid template to this row as the header
-                                const headerRow = tracklist.querySelector('[role="columnheader"]')?.parentElement;
-                                if (headerRow && headerRow.style.gridTemplateColumns) {
-                                    row.style.gridTemplateColumns = headerRow.style.gridTemplateColumns;
-                                }
-
-                                // Update aria-colindex for sort-play and duration cells
-                                insertTarget.setAttribute('aria-colindex', '6');
-                                const durationCell = row.querySelector('.main-trackList-rowSectionEnd');
-                                if (durationCell) {
-                                    durationCell.setAttribute('aria-colindex', '7');
-                                }
-                            }
-                        } else {
-                            // Use the new method: insert after Date added cell
-                            let dateAddedCell = null;
-                            const cells = row.querySelectorAll('[role="gridcell"]');
-                            
-                            // Find Date added cell
-                            for (const cell of cells) {
-                                if (cell.getAttribute('aria-colindex') === '4') {
-                                    dateAddedCell = cell;
-                                    break;
-                                }
-                            }
-
-                            if (dateAddedCell) {
-                                // Create heart container as a proper column cell
-                                const heartContainer = document.createElement('div');
-                                heartContainer.className = 'lastfm-loved-cell main-trackList-rowSectionVariable';
-                                heartContainer.setAttribute('role', 'gridcell');
-                                heartContainer.setAttribute('aria-colindex', '5');
-                                heartContainer.style.cssText = `
-                                    display: flex;
-                                    align-items: center;
-                                    justify-content: center;
-                                    padding: 0 8px;
-                                `;
-
-                                // Render React component
-                                ReactDOM.render(
-                                    React.createElement(LastfmLovedCell, {
-                                        artist: artistName,
-                                        track: trackName
-                                    }),
-                                    heartContainer
-                                );
-
-                                // Insert directly after Date added cell
-                                dateAddedCell.insertAdjacentElement('afterend', heartContainer);
-
-                                // Apply the same grid template to this row as the header
-                                const headerRow = tracklist.querySelector('[role="columnheader"]')?.parentElement;
-                                if (headerRow && headerRow.style.gridTemplateColumns) {
-                                    row.style.gridTemplateColumns = headerRow.style.gridTemplateColumns;
-                                }
-
-                                // Update aria-colindex for Duration cell (now becomes column 6)
-                                const durationCell = row.querySelector('.main-trackList-rowSectionEnd');
-                                if (durationCell) {
-                                    durationCell.setAttribute('aria-colindex', '6');
-                                }
-                            }
-                        }
-
-                        // Mark the row as processed to prevent future processing
-                        row.setAttribute('data-lastfm-heart-added', 'true');
-                        heartsAdded++;
-
-                        // console.log(`[LastFM Debug] Heart added to playlist row ${index}: ${trackName} by ${artistName}`);
-                    } else {
-                        // console.log(`[LastFM Debug] Row ${index} - trying non-playlist view insertion`);
-                        // Non-playlist views (album, artist): Insert heart as 2nd-to-last column
-                        const endSection = row.querySelector('.main-trackList-rowSectionEnd');
-
-                        // console.log(`[LastFM Debug] Row ${index} non-playlist - endSection: ${!!endSection}`);
-
-                        if (endSection) {
-                            // Create heart container as a proper grid cell
-                            const heartContainer = document.createElement('div');
-                            heartContainer.className = 'lastfm-loved-cell main-trackList-rowSectionVariable';
-                            heartContainer.setAttribute('role', 'gridcell');
-                            heartContainer.style.cssText = `
-                                display: flex;
-                                align-items: center;
-                                justify-content: center;
-                                padding: 0 8px;
-                            `;
-
-                            // Render React component
-                            ReactDOM.render(
-                                React.createElement(LastfmLovedCell, {
-                                    artist: artistName,
-                                    track: trackName
-                                }),
-                                heartContainer
-                            );
-
-                            // Insert inside endSection, between Add to Liked Songs button and duration
-                            const addToLikedButton = endSection.querySelector('button[aria-label*="Add to Liked Songs"]');
-                            const durationText = endSection.querySelector('.e-91000-text');
-
-                            if (addToLikedButton && durationText) {
-                                // Insert after the Add to Liked Songs button, before duration
-                                endSection.insertBefore(heartContainer, durationText);
-                            } else {
-                                // Fallback: insert at the beginning of endSection
-                                endSection.insertBefore(heartContainer, endSection.firstChild);
-                            }
-
-                            // Apply the same grid template to album view rows as the header
-                            // console.log(`[LastFM Debug] Row ${index} before grid change:`, row.style.gridTemplateColumns);
-                            row.style.setProperty('grid-template-columns', '16px 6fr 3fr 3fr', 'important');
-                            // console.log(`[LastFM Debug] Row ${index} after grid change:`, row.style.gridTemplateColumns);
-
-                            // Mark the row as processed to prevent future processing
-                            row.setAttribute('data-lastfm-heart-added', 'true');
-                            heartsAdded++;
-
-                            // console.log(`[LastFM Debug] Heart added to non-playlist row ${index}: ${trackName} by ${artistName}`);
-                        }
-                    }
-                }
-            });
-
-            // if (rowsToProcess.length > 0) {
-            //     console.log(`[LastFM Debug] Processed ${rowsToProcess.length} rows, added ${heartsAdded} hearts`);
-            // }
-        });
-    }
-
-    function addLovedColumnOld() {
-        const playlistViews = document.querySelectorAll('.main-trackList-indexable');
-        // console.log('Last.fm Loved Extension: Found', playlistViews.length, 'tracklist views');
-
-        playlistViews.forEach(view => {
-            if (view.querySelector('.lastfm-loved-header')) return;
-
-            const headerRow = view.querySelector('[role="columnheader"]')?.parentElement;
-            if (!headerRow) return;
-
-            const lovedHeader = document.createElement('div');
-            lovedHeader.className = 'lastfm-loved-header';
-            lovedHeader.setAttribute('role', 'columnheader');
-            lovedHeader.style.cssText = `
-                display: flex;
-                justify-content: center;
-                align-items: center;
-                width: 48px;
-                height: 40px;
-                color: #b3b3b3;
-                font-size: 12px;
-                font-weight: 400;
-                text-transform: uppercase;
-                letter-spacing: 1px;
-            `;
-            lovedHeader.textContent = '♥';
-            headerRow.appendChild(lovedHeader);
-
-            const trackRows = view.querySelectorAll('[data-testid="tracklist-row"]');
-            trackRows.forEach(row => {
-                if (row.querySelector('.lastfm-loved-cell')) return;
-
-                const trackNameElement = row.querySelector('[data-testid="internal-track-link"]');
-                const artistElement = row.querySelector('[data-testid="internal-track-link"]')?.closest('[role="gridcell"]')?.nextElementSibling?.querySelector('a');
-
-                if (trackNameElement && artistElement) {
-                    const trackName = trackNameElement.textContent;
-                    const artistName = artistElement.textContent;
-
-                    const lovedCell = document.createElement('div');
-                    lovedCell.className = 'lastfm-loved-cell';
-                    lovedCell.setAttribute('role', 'gridcell');
-                    lovedCell.style.cssText = `
-                        display: flex;
-                        justify-content: center;
-                        align-items: center;
-                        width: 48px;
-                        height: 56px;
-                    `;
-
-                    ReactDOM.render(
-                        React.createElement(LastfmLovedCell, {
-                            artist: artistName,
-                            track: trackName
-                        }),
-                        lovedCell
-                    );
-
-                    row.appendChild(lovedCell);
-                }
-            });
-        });
-    }
-
-    function openConfigModal() {
-        const modal = document.createElement('div');
-        modal.style.cssText = `
-            position: fixed;
-            top: 0;
-            left: 0;
-            width: 100%;
-            height: 100%;
-            background: rgba(0, 0, 0, 0.8);
-            display: flex;
-            justify-content: center;
+    const HEART = '<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M8 14.5 1.9 8.2A3.8 3.8 0 0 1 8 3.6a3.8 3.8 0 0 1 6.1 4.6z"/></svg>';
+
+    function injectStyles() {
+        if (document.getElementById('lastfm-loved-style')) {
+            return;
+        }
+
+        const style = document.createElement('style');
+        style.id = 'lastfm-loved-style';
+        style.textContent = `
+        .lastfm-loved-badge {
+            display: inline-flex;
             align-items: center;
-            z-index: 9999;
-        `;
-
-        const modalContent = document.createElement('div');
-        modalContent.style.cssText = `
-            background: #282828;
-            padding: 24px;
-            border-radius: 8px;
-            width: 400px;
-            max-width: 90vw;
-        `;
-
-        modalContent.innerHTML = `
-            <h2 style="color: white; margin-bottom: 20px;">Last.fm Configuration</h2>
-            <div style="margin-bottom: 16px;">
-                <label style="color: #b3b3b3; display: block; margin-bottom: 8px;">API Key:</label>
-                <input type="text" id="apiKey" value="${lastfmApiKey}" style="width: 100%; padding: 8px; background: #404040; border: 1px solid #535353; color: white; border-radius: 4px;">
-            </div>
-            <div style="margin-bottom: 16px;">
-                <label style="color: #b3b3b3; display: block; margin-bottom: 8px;">Username:</label>
-                <input type="text" id="username" value="${lastfmUsername}" style="width: 100%; padding: 8px; background: #404040; border: 1px solid #535353; color: white; border-radius: 4px;">
-            </div>
-            <div style="margin-bottom: 16px;">
-                <label style="color: #b3b3b3; display: block; margin-bottom: 8px;">Session Key:</label>
-                <input type="text" id="sessionKey" value="${lastfmSessionKey}" style="width: 100%; padding: 8px; background: #404040; border: 1px solid #535353; color: white; border-radius: 4px;">
-            </div>
-            <div style="margin-bottom: 20px;">
-                <label style="color: #b3b3b3; display: block; margin-bottom: 8px;">Shared Secret:</label>
-                <input type="text" id="sharedSecret" value="${lastfmSharedSecret}" style="width: 100%; padding: 8px; background: #404040; border: 1px solid #535353; color: white; border-radius: 4px;">
-            </div>
-            <div style="display: flex; gap: 12px; justify-content: flex-end;">
-                <button id="cancelBtn" style="padding: 8px 16px; background: #404040; color: white; border: 1px solid #535353; border-radius: 4px; cursor: pointer;">Cancel</button>
-                <button id="saveBtn" style="padding: 8px 16px; background: #1ed760; color: black; border: none; border-radius: 4px; cursor: pointer;">Save</button>
-            </div>
-        `;
-
-        modal.appendChild(modalContent);
-        document.body.appendChild(modal);
-
-        document.getElementById('cancelBtn').onclick = () => {
-            document.body.removeChild(modal);
-        };
-
-        document.getElementById('saveBtn').onclick = () => {
-            lastfmApiKey = document.getElementById('apiKey').value;
-            lastfmUsername = document.getElementById('username').value;
-            lastfmSessionKey = document.getElementById('sessionKey').value;
-            lastfmSharedSecret = document.getElementById('sharedSecret').value;
-            saveConfig();
-            document.body.removeChild(modal);
-            Spicetify.showNotification('Last.fm configuration saved!');
-        };
-
-        modal.onclick = (e) => {
-            if (e.target === modal) {
-                document.body.removeChild(modal);
-            }
-        };
-    }
-
-    new Spicetify.Menu.Item('Last.fm Loved Config', false, openConfigModal).register();
-
-    loadConfig();
-    // console.log('[LastFM Debug] Extension loaded, config loaded');
-
-    // Debug function to check current DOM structure
-    function debugSpotifyDOM() {
-        // console.log('[LastFM Debug] === Spotify DOM Check ===');
-        // Debug function available for manual debugging
-    }
-
-    // Add debug command to window for manual checking
-    window.debugSpotifyDOM = debugSpotifyDOM;
-
-    // Throttle execution to prevent infinite loops and crashes
-    let isProcessing = false;
-    let throttleTimeout = null;
-
-    const observer = new MutationObserver((mutations) => {
-        // Skip if already processing
-        if (isProcessing) return;
-
-        // Only trigger if it's not our own changes
-        let shouldRun = false;
-        mutations.forEach(mutation => {
-            mutation.addedNodes.forEach(node => {
-                if (node.nodeType === Node.ELEMENT_NODE &&
-                    !node.classList?.contains('lastfm-loved-cell') &&
-                    !node.classList?.contains('lastfm-loved-nowplaying') &&
-                    !node.classList?.contains('lastfm-loved-sidenav') &&
-                    !node.classList?.contains('lastfm-loved-header')) {
-                    shouldRun = true;
-                }
-            });
-        });
-
-        if (shouldRun) {
-            // Clear any existing timeout
-            if (throttleTimeout) {
-                clearTimeout(throttleTimeout);
-            }
-
-            // Throttle execution to prevent rapid-fire processing
-            throttleTimeout = setTimeout(() => {
-                if (!isProcessing) {
-                    isProcessing = true;
-                    try {
-                        addLovedColumn();
-                        addNowPlayingHeart();
-                        addSideNavHeart();
-                    } catch (error) {
-                        console.error('LastFM Extension error:', error);
-                    } finally {
-                        isProcessing = false;
-                    }
-                }
-            }, 100); // 100ms throttle
+            gap: 6px;
+            margin-inline-end: 16px;
+            color: var(--spice-subtext, #b3b3b3);
+            opacity: .75;
+            cursor: pointer;
+            background: none;
+            border: 0;
+            padding: 0;
         }
-    });
+        .lastfm-loved-badge:hover { opacity: 1; }
+        .lastfm-loved-badge svg { fill: currentColor; }
+        .lastfm-loved-badge[data-loved="1"] { color: var(--spice-button-active, #1ed760); opacity: 1; }
+        .lastfm-loved-badge[data-busy="1"] { opacity: .4; pointer-events: none; }
+        .lastfm-loved-count { font-variant-numeric: tabular-nums; min-width: 1.5em; text-align: right; }
+        `;
+        document.head.appendChild(style);
+    }
 
-    observer.observe(document.body, {
-        childList: true,
-        subtree: true
-    });
+    function readRow(row) {
+        const cells = row.querySelectorAll('[role="gridcell"]');
+        if (cells.length < 2) {
+            return null;
+        }
 
-    addSideNavHeart();
-    addNowPlayingHeart();
-    addLovedColumn();
+        const titleCell = row.querySelector('[role="gridcell"][aria-colindex="2"]') || cells[1];
+        const titleNode = titleCell.querySelector('div[data-encore-id="text"]');
+        if (!titleNode) {
+            return null;
+        }
+
+        const artistLink = titleCell.querySelector('a[href^="/artist/"]');
+        const subtitle = titleCell.querySelector('span[data-encore-id="text"]:last-of-type');
+        const artist = (artistLink?.textContent || subtitle?.textContent || '').split(/\s*,\s*/)[0].trim();
+        const title = titleNode.textContent.trim();
+
+        if (!artist || !title) {
+            return null;
+        }
+
+        const target = cells[cells.length - 1];
+
+        // Match whatever encore text class the duration uses, so the badge tracks Spotify's own sizing.
+        const sibling = target.querySelector('[data-encore-id="text"]');
+
+        return { artist, title, target, textClass: sibling ? sibling.className : '' };
+    }
+
+    function decorate(row) {
+        const info = readRow(row);
+        if (!info) {
+            return;
+        }
+
+        const state = lookup(info.artist, info.title);
+        const stamp = `${state.key}|${state.plays}|${state.loved ? 1 : 0}`;
+        if (row.dataset.lastfmStamp === stamp) {
+            return;
+        }
+        row.dataset.lastfmStamp = stamp;
+
+        let badge = row.querySelector('.lastfm-loved-badge');
+        if (!badge) {
+            badge = document.createElement('button');
+            badge.className = 'lastfm-loved-badge';
+            badge.innerHTML = `${HEART}<span class="lastfm-loved-count"></span>`;
+            badge.addEventListener('click', event => {
+                event.stopPropagation();
+                event.preventDefault();
+                toggleLove(info.artist, info.title, badge);
+            });
+            info.target.prepend(badge);
+        }
+
+        badge.dataset.loved = state.loved ? '1' : '0';
+        badge.title = `${info.artist} - ${info.title}: ${state.plays} plays on Last.fm`;
+
+        const count = badge.querySelector('.lastfm-loved-count');
+        count.className = `lastfm-loved-count ${info.textClass}`;
+        count.textContent = state.plays || '';
+    }
+
+    function scan() {
+        if (!configured()) {
+            return;
+        }
+        for (const row of document.querySelectorAll('div[role="row"][aria-rowindex]')) {
+            decorate(row);
+        }
+    }
+
+    let frame = 0;
+
+    function repaint(force) {
+        if (force) {
+            for (const row of document.querySelectorAll('[data-lastfm-stamp]')) {
+                delete row.dataset.lastfmStamp;
+            }
+        }
+        if (frame) {
+            return;
+        }
+        frame = requestAnimationFrame(() => {
+            frame = 0;
+            scan();
+        });
+    }
+
+    async function connect(apiKey, sharedSecret) {
+        config.apiKey = apiKey;
+        config.sharedSecret = sharedSecret;
+
+        const token = (await apiGet({ method: 'auth.getToken' })).token;
+        const url = `${AUTH_URL}?api_key=${apiKey}&token=${token}`;
+
+        window.open(url, '_blank');
+        Spicetify.showNotification('Approve the extension on last.fm, waiting...');
+
+        const deadline = Date.now() + AUTH_TIMEOUT_MS;
+        const sigBase = `api_key${apiKey}methodauth.getSessiontoken${token}${sharedSecret}`;
+        const api_sig = await md5(unescape(encodeURIComponent(sigBase)));
+
+        while (Date.now() < deadline) {
+            await sleep(AUTH_POLL_MS);
+            try {
+                const data = await apiGet({ method: 'auth.getSession', token, api_sig });
+                config.username = data.session.name;
+                config.sessionKey = data.session.key;
+                saveConfig();
+                Spicetify.showNotification(`Last.fm connected as ${config.username}`);
+                fullSync('first run');
+                return true;
+            } catch (e) {
+                // Token stays unauthorized until the browser approval lands.
+            }
+        }
+
+        Spicetify.showNotification('Last.fm authorization timed out', true);
+        return false;
+    }
+
+    function field(label, value, type = 'text') {
+        return `
+        <label style="display:block;margin-bottom:12px">
+            <span style="display:block;margin-bottom:4px;color:var(--spice-subtext)">${label}</span>
+            <input type="${type}" value="${value}" data-lastfm-field="${label}"
+                style="width:100%;padding:8px;background:var(--spice-card,#282828);border:1px solid var(--spice-button-disabled,#535353);color:var(--spice-text,#fff);border-radius:4px">
+        </label>`;
+    }
+
+    function openConfig() {
+        const content = document.createElement('div');
+        content.innerHTML = `
+        ${field('API key', config.apiKey)}
+        ${field('Shared secret', config.sharedSecret, 'password')}
+        <div style="display:flex;gap:8px;margin-top:16px;flex-wrap:wrap">
+            <button data-lastfm-action="connect" class="main-buttons-button" style="padding:8px 16px;border-radius:16px;border:0;background:var(--spice-button,#1ed760);color:#000;cursor:pointer">Connect</button>
+            <button data-lastfm-action="resync" style="padding:8px 16px;border-radius:16px;border:1px solid var(--spice-button-disabled,#535353);background:none;color:var(--spice-text,#fff);cursor:pointer">Full resync</button>
+        </div>
+        <p data-lastfm-status style="margin-top:16px;color:var(--spice-subtext)"></p>`;
+
+        const status = content.querySelector('[data-lastfm-status]');
+        const inputs = [...content.querySelectorAll('input')];
+
+        const describe = () => {
+            status.textContent = configured()
+                ? `${config.username}: ${plays.size} tracks cached, ${loved.size} loved, synced ${syncedAt ? new Date(syncedAt).toLocaleString() : 'never'}`
+                : 'Not connected. Create an API account at last.fm/api/account/create, paste the key and secret, then press Connect.';
+        };
+        describe();
+
+        content.querySelector('[data-lastfm-action="connect"]').onclick = async () => {
+            status.textContent = 'Opening last.fm for approval...';
+            await connect(inputs[0].value.trim(), inputs[1].value.trim());
+            describe();
+        };
+
+        content.querySelector('[data-lastfm-action="resync"]').onclick = async () => {
+            status.textContent = 'Syncing...';
+            await fullSync('manual');
+            describe();
+        };
+
+        Spicetify.PopupModal.display({ title: 'Last.fm loved', content, isLarge: true });
+    }
+
+    async function init() {
+        loadConfig();
+        injectStyles();
+
+        const cached = await cacheRead();
+        if (cached && cached.username === config.username) {
+            for (const [k, v] of cached.plays) {
+                plays.set(k, v);
+            }
+            for (const k of cached.loved) {
+                loved.add(k);
+            }
+            lastScrobbleTs = cached.lastScrobbleTs || 0;
+            syncedAt = cached.syncedAt || 0;
+        }
+
+        new Spicetify.Menu.Item('Last.fm loved', false, openConfig).register();
+
+        new MutationObserver(() => repaint(false)).observe(document.body, { childList: true, subtree: true });
+        repaint(true);
+
+        if (configured() && (!plays.size || Date.now() - syncedAt > FULL_SYNC_MAX_AGE_MS)) {
+            fullSync(plays.size ? 'cache stale' : 'first run');
+        }
+
+        setInterval(scrobbleDelta, SCROBBLE_POLL_MS);
+        setInterval(lovedDelta, LOVED_POLL_MS);
+    }
+
+    init();
 })();

@@ -1,163 +1,88 @@
-# ❤️ Last.fm loved tracks column for Spotify
+# ❤️ Last.fm play counts and loved tracks for Spotify
 
 [![JavaScript](https://img.shields.io/badge/JavaScript-F7DF1E?style=for-the-badge&logo=javascript&logoColor=black)](https://developer.mozilla.org/en-US/docs/Web/JavaScript)
 [![Spotify](https://img.shields.io/badge/Spotify-1ED760?style=for-the-badge&logo=spotify&logoColor=white)](https://spicetify.app/)
-[![Last.fm](https://img.shields.io/badge/Last.fm-D51007?style=for-the-badge&logo=last.fm&logoColor=white)](https://last.fm/) ![Version](https://img.shields.io/badge/version-1.2.2-blue?style=for-the-badge)
+[![Last.fm](https://img.shields.io/badge/Last.fm-D51007?style=for-the-badge&logo=last.fm&logoColor=white)](https://last.fm/) ![Version](https://img.shields.io/badge/version-2.0.0-blue?style=for-the-badge)
 
-[A Spicetify](https://github.com/spicetify) extension that adds a Last.fm loved tracks column to Spotify playlists and artist views with clickable heart icons.
-
-![image](https://github.com/user-attachments/assets/f8e4182c-4f5f-47de-b280-5aa0327cfe3e)
+A [Spicetify](https://github.com/spicetify) extension that shows your Last.fm play count and loved status on every track row in Spotify, with clickable hearts.
 
 ## Features
 
-- **Heart Icon Column**: Adds a clickable heart column to playlist and artist views
-- **Real-time Status**: Shows current loved status from your Last.fm account
-- **One-click Love/Unlove**: Toggle track love status directly from Spotify
-- **Visual Feedback**: Green hearts for loved tracks, gray for unloved
-- **Seamless Integration**: Matches Spotify's native design language
-- **Auto-refresh**: Automatically updates when navigating between views
+- Play count and heart on every track row, in every list view
+- Click the heart to love or unlove the track on Last.fm
+- Your whole library is synced into a local cache, so rendering makes no network calls
+- New scrobbles are picked up once a minute, loves every five minutes
+- No custom columns, so it does not fight other extensions such as sort-play
 
-## Requirements
+## How it works
 
-- [Spicetify](https://spicetify.app/) installed and running
-- [Last.fm account](https://last.fm/) with API access
-- Last.fm API key and session key
+The extension syncs `user.getTopTracks` and `user.getLovedTracks` into IndexedDB once, then keeps that cache warm with `user.getRecentTracks`. Drawing a row is a local map lookup. Only loving and unloving hits the network at click time.
+
+Rows are found through role and aria attributes rather than Spotify's obfuscated class names, so a Spotify update does not silently kill the hearts.
 
 ## Setup
 
-### 1. Get Last.fm API Credentials
+### 1. Create a Last.fm API account
 
-#### Step 1: Get your API Key
-
-1. Go to [Last.fm API account creation](https://www.last.fm/api/account/create)
-2. Fill in the form:
-   - **Application name**: `Spicetify LastFM Loved` (or any name you prefer)
-   - **Application description**: `Spicetify extension for Last.fm loved tracks`
-   - **Application homepage URL**: `https://github.com/ronilaukkarinen/spicetify-lastfm-loved`
-   - **Callback URL**: Leave empty or use `http://localhost`
-3. Submit the form and note your **API Key** and **Shared Secret**
-
-#### Step 2: Get your Session Key (Authentication)
-
-1. Replace `YOUR_API_KEY` in this URL with your actual API key:
-   ```
-   https://www.last.fm/api/auth/?api_key=YOUR_API_KEY&cb=http://localhost
-   ```
-2. Open this URL in your browser and authorize the application
-3. After authorization, you'll be redirected to a page with a token in the URL like:
-   ```
-   http://localhost/?token=SOME_TOKEN_HERE
-   ```
-4. Copy the token from the URL
-5. Create an API signature using this command (replace the values):
-   ```bash
-   echo -n "api_keyYOUR_API_KEYmethodauth.getSessiontokenYOUR_TOKENYOUR_SHARED_SECRET" | md5sum | cut -d' ' -f1
-   ```
-6. Make a GET request to:
-   ```
-   https://ws.audioscrobbler.com/2.0/?method=auth.getSession&api_key=YOUR_API_KEY&token=YOUR_TOKEN&api_sig=YOUR_MD5_HASH&format=json
-   ```
-7. The response will contain your session key in the `key` field
-
-#### What you'll need for configuration:
-
-- **API Key**: From step 1
-- **Username**: Your Last.fm username  
-- **Session Key**: From authentication process above
+Go to [last.fm/api/account/create](https://www.last.fm/api/account/create) and fill in any name and description. Note the **API key** and **shared secret**.
 
 ### 2. Install the extension
 
-#### Manual installation
-
-On Windows make sure you have lastfmLoved.js in `C:\Users\YourUsername\AppData\Roaming\spicetify\Extensions`. On Linux/Mac:
-
 ```bash
 cd $HOME/.config/spicetify/Extensions
-git clone https://github.com/ronilaukkarinen/spicetify-lastfm-loved.git
-cd spicetify-lastfm-loved
-cp lastfmLoved.js ..
-cd ..
-```
-
-Apply:
-```
+git clone https://github.com/rollecode/spicetify-lastfm-loved.git
+ln -s $(pwd)/spicetify-lastfm-loved/lastfmLoved.js .
 spicetify config extensions lastfmLoved.js
 spicetify apply
 ```
 
-### 3. Configure the Extension
+On Windows the extensions directory is `%APPDATA%\spicetify\Extensions`.
 
-1. Open Spotify with Spicetify
-2. Right-click anywhere → **"Last.fm Loved Config"**
-3. Enter your credentials (from Step 1):
-   - **API Key**: Your Last.fm API key (from the API account creation)
-   - **Username**: Your Last.fm username (your profile name)
-   - **Session Key**: Your authenticated session key (from the authentication process)
-4. Click **Save**
+### 3. Connect
 
-**Note**: All three fields are required. The extension won't work without a valid session key.
+1. Open the Spicetify menu in Spotify and pick **Last.fm loved**
+2. Paste the API key and shared secret
+3. Press **Connect**, approve the extension in the browser tab that opens
+
+The extension fetches the session key itself and starts the first sync. A full sync of a large library takes a few minutes and runs in the background.
 
 ## Usage
 
-Once configured, you'll see a heart column (♥) in your playlists and artist views:
+- Subdued heart: not loved on Last.fm
+- Green heart: loved on Last.fm
+- Number next to the heart: your play count
+- Click the heart to toggle
 
-- **Gray heart**: Track is not loved on Last.fm
-- **Green heart**: Track is loved on Last.fm
-- **Click heart**: Toggle love/unlove status
-
-The extension automatically syncs with your Last.fm account and updates the display in real-time.
+**Full resync** in the config modal rebuilds the cache from scratch.
 
 ## Troubleshooting
 
-### Hearts not appearing
+### Nothing renders
 
-- Ensure you have the latest version of Spicetify installed
-- Check that the extension is properly loaded in Spicetify settings
-- Verify your Last.fm credentials in the configuration
+Open the config modal. If it says not connected, the credentials are missing. If it shows a track count of zero, press Full resync and watch for a notification.
 
-### API errors
+### Counts look stale
 
-- Double-check your API key and session key
-- Ensure your Last.fm account has proper API access
-- Try refreshing the Spotify page
+The cache refreshes fully once a day and follows new scrobbles every minute. Full resync forces it.
 
-### Column not showing
+### Hearts vanished after a Spotify update
 
-- The extension works with playlist and artist views
-- Try navigating to a different playlist and back
-- Restart Spotify if the column doesn't appear
+Re-run `spicetify apply`. A Spotify update replaces the client and removes the patch.
 
 ## Privacy
 
-This extension:
-
-- **Does**: Connect to Last.fm API to fetch and update loved track status
-- **Does**: Store your API credentials locally in browser storage
-- **Does Not**: Send your data to any third parties
-- **Does Not**: Track your listening habits beyond Last.fm integration
-
-Your Last.fm credentials are stored locally and only used for API communication with Last.fm servers.
+Credentials live in the client's local storage and the cache in IndexedDB, both on your machine. The only outbound traffic is to the Last.fm API.
 
 ## Development
 
-### Setup
-
 ```bash
-git clone https://github.com/ronilaukkarinen/spicetify-lastfm-loved.git
-cd spicetify-lastfm-loved
-```
-
-### Local development
-
-```bash
-# Link to Spicetify extensions directory
 ln -s $(pwd)/lastfmLoved.js ~/.config/spicetify/Extensions/
 spicetify config extensions lastfmLoved.js
 spicetify apply
 ```
 
-### Debugging
+For a fast iteration loop, run `spicetify enable-devtools`, then copy the file straight into the patched bundle and reload the renderer instead of re-applying:
 
-- Open Spotify Developer Tools (Ctrl+Shift+I) (you need to `spicetify enable-devtools` first)
-- Check console for any Last.fm API errors
-- Verify network requests to Last.fm API endpoints
+```bash
+cp lastfmLoved.js <spotify-install>/Apps/xpui/extensions/lastfmLoved.js
+```
