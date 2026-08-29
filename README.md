@@ -6,6 +6,8 @@
 
 A [Spicetify](https://github.com/spicetify) extension that shows your Last.fm play count and loved status on every track row in Spotify, with clickable hearts.
 
+![image](https://github.com/user-attachments/assets/f8e4182c-4f5f-47de-b280-5aa0327cfe3e)
+
 ## Features
 
 - Real **Loved** and **Your plays** columns in track lists, with headers
