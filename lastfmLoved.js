@@ -537,7 +537,7 @@
         .lastfm-column-head > div { display: flex; justify-content: center; width: 100%; background: none; }
         .lastfm-column-head span { background: none; color: inherit; padding: 0; margin: 0; }
         .lastfm-plays-cell > span { padding: 0; margin: 0; }
-        .lastfm-loved-nowplaying { margin-inline-start: 4px; }
+        .lastfm-loved-nowplaying { margin-inline-start: 4px; position: relative; top: -2px; }
         `;
         document.head.appendChild(style);
     }
