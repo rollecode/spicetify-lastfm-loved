@@ -1,3 +1,7 @@
+### 2.0.2: 2026-08-30
+
+* Delay first sync until after Spotify starts
+
 ### 2.0.1: 2026-08-29
 
 * Hide unloved hearts until row hover

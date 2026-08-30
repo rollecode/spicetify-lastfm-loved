@@ -23,6 +23,7 @@
     const AUTH_POLL_MS = 3000;
     const AUTH_TIMEOUT_MS = 180 * 1000;
     const REPAINT_DEBOUNCE_MS = 60;
+    const STARTUP_SYNC_DELAY_MS = 30 * 1000;
     const LOVED_COLUMN = '60px';
     const PLAYS_COLUMN = 'minmax(80px, 0.6fr)';
     const SEP = '␟';
@@ -908,12 +909,16 @@
         Spicetify.Player.addEventListener('songchange', () => repaint(false));
         repaint(true);
 
+        // Cached rows are already on screen, so the refresh can wait until
+        // Spotify has finished starting rather than firing 80+ requests into it.
         if (configured() && (!plays.size || Date.now() - syncedAt > FULL_SYNC_MAX_AGE_MS)) {
-            fullSync(plays.size ? 'cache stale' : 'first run');
+            setTimeout(() => fullSync(plays.size ? 'cache stale' : 'first run'), STARTUP_SYNC_DELAY_MS);
         }
 
-        setInterval(scrobbleDelta, SCROBBLE_POLL_MS);
-        setInterval(lovedDelta, LOVED_POLL_MS);
+        setTimeout(() => {
+            setInterval(scrobbleDelta, SCROBBLE_POLL_MS);
+            setInterval(lovedDelta, LOVED_POLL_MS);
+        }, STARTUP_SYNC_DELAY_MS);
     }
 
     init();
