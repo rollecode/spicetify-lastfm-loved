@@ -2,7 +2,7 @@
 
 [![JavaScript](https://img.shields.io/badge/JavaScript-F7DF1E?style=for-the-badge&logo=javascript&logoColor=black)](https://developer.mozilla.org/en-US/docs/Web/JavaScript)
 [![Spotify](https://img.shields.io/badge/Spotify-1ED760?style=for-the-badge&logo=spotify&logoColor=white)](https://spicetify.app/)
-[![Last.fm](https://img.shields.io/badge/Last.fm-D51007?style=for-the-badge&logo=last.fm&logoColor=white)](https://last.fm/) ![Version](https://img.shields.io/badge/version-2.0.4-blue?style=for-the-badge)
+[![Last.fm](https://img.shields.io/badge/Last.fm-D51007?style=for-the-badge&logo=last.fm&logoColor=white)](https://last.fm/) ![Version](https://img.shields.io/badge/version-2.1.0-blue?style=for-the-badge)
 
 A [Spicetify](https://github.com/spicetify) extension that shows your Last.fm play count and loved status on every track row in Spotify, with clickable hearts.
 
@@ -49,6 +49,21 @@ On Windows the extensions directory is `%APPDATA%\spicetify\Extensions`.
 3. Press **Connect**, approve the extension in the browser tab that opens
 
 The extension fetches the session key itself and starts the first sync. A full sync of a large library takes a few minutes and runs in the background.
+
+### 4. Optional: survive profile resets
+
+Spotify occasionally resets its own profile, which clears local storage and with it your credentials. To make that harmless, drop the same values in a file the extension reads when local storage is empty:
+
+```json
+{
+  "apiKey": "...",
+  "sharedSecret": "...",
+  "username": "...",
+  "sessionKey": "..."
+}
+```
+
+Save it as `extensions/lastfm-loved-config.json` inside the patched Spotify bundle, mode 600. Keep a copy outside the bundle, since `spicetify apply` rewrites that directory.
 
 ## Usage
 

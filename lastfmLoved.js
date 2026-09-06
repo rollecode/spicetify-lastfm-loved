@@ -5,6 +5,7 @@
     }
 
     const CONFIG_KEY = 'lastfm-loved-config';
+    const CONFIG_FILE = 'extensions/lastfm-loved-config.json';
     const DB_NAME = 'lastfm-loved';
     const STORE = 'cache';
     const CACHE_ID = 'library';
@@ -197,14 +198,29 @@
     // Last.fm collapses a one-item list into a bare object instead of an array.
     const asArray = value => (Array.isArray(value) ? value : value ? [value] : []);
 
-    function loadConfig() {
+    // Spotify resets its profile now and then, taking local storage with it.
+    // A copy beside the extension survives that, and every Spotify update.
+    async function loadConfig() {
         try {
             const raw = localStorage.getItem(CONFIG_KEY);
             if (raw) {
                 Object.assign(config, JSON.parse(raw));
+                return;
             }
         } catch (e) {
             console.error('[lastfm] config unreadable', e);
+        }
+
+        try {
+            const res = await fetch(CONFIG_FILE);
+            if (!res.ok) {
+                return;
+            }
+            Object.assign(config, await res.json());
+            saveConfig();
+            console.info('[lastfm] config restored from', CONFIG_FILE);
+        } catch (e) {
+            console.error('[lastfm] config file unreadable', e);
         }
     }
 
@@ -928,7 +944,7 @@
     }
 
     async function init() {
-        loadConfig();
+        await loadConfig();
         injectStyles();
 
         const cached = await cacheRead();

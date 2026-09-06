@@ -1,3 +1,8 @@
+### 2.1.0: 2026-10-17
+
+* Read credentials from a config file
+* Survive Spotify profile resets
+
 ### 2.0.4: 2026-10-02
 
 * Nudge now playing heart down and left
