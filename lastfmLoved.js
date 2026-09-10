@@ -554,6 +554,48 @@
         .lastfm-column-head span { background: none; color: inherit; padding: 0; margin: 0; }
         .lastfm-plays-cell > span { padding: 0; margin: 0; }
         .lastfm-loved-nowplaying { margin-inline-start: 4px; position: relative; top: -2px; }
+
+        /* Spotify 1.2.98 ships no rules for the generic modal classes any more,
+           so the config popup renders unpadded. Style it here rather than
+           relying on the client. */
+        .GenericModal > .main-embedWidgetGenerator-container {
+            padding: 24px 32px 32px;
+            border-radius: 8px;
+            max-width: 520px;
+            background: var(--spice-card, #282828);
+        }
+        .GenericModal .main-trackCreditsModal-header {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 16px;
+            margin-bottom: 24px;
+        }
+        .GenericModal .main-trackCreditsModal-header h1 {
+            margin: 0;
+            font-size: 24px;
+            line-height: 1.2;
+        }
+        .GenericModal .main-trackCreditsModal-closeBtn {
+            flex: 0 0 auto;
+            width: 32px;
+            height: 32px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 0;
+            border: 0;
+            border-radius: 50%;
+            background: none;
+            color: var(--spice-subtext, #b3b3b3);
+            cursor: pointer;
+        }
+        .GenericModal .main-trackCreditsModal-closeBtn:hover {
+            color: var(--spice-text, #fff);
+            background: var(--spice-button-disabled, #535353);
+        }
+        .GenericModal .main-trackCreditsModal-closeBtn svg { fill: currentColor; }
+        .GenericModal .main-trackCreditsModal-mainSection { overflow: visible; }
         `;
         document.head.appendChild(style);
     }

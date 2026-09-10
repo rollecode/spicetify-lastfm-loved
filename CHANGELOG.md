@@ -1,3 +1,7 @@
+### 2.0.3: 2026-09-10
+
+* Fix unpadded config modal on Spotify 1.2.99
+
 ### 2.0.2: 2026-08-30
 
 * Delay first sync until after Spotify starts
