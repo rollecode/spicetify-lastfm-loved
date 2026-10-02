@@ -553,7 +553,7 @@
         .lastfm-column-head > div { display: flex; justify-content: center; width: 100%; background: none; }
         .lastfm-column-head span { background: none; color: inherit; padding: 0; margin: 0; }
         .lastfm-plays-cell > span { padding: 0; margin: 0; }
-        .lastfm-loved-nowplaying { margin-inline-start: 4px; position: relative; top: -2px; }
+        .lastfm-loved-nowplaying { margin-inline-start: 4px; position: relative; top: -1px; left: -1px; }
 
         /* Spotify 1.2.98 ships no rules for the generic modal classes any more,
            so the config popup renders unpadded. Style it here rather than

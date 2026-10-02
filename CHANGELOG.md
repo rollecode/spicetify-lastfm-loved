@@ -1,3 +1,7 @@
+### 2.0.4: 2026-10-02
+
+* Nudge now playing heart down and left
+
 ### 2.0.3: 2026-09-10
 
 * Fix unpadded config modal on Spotify 1.2.99
