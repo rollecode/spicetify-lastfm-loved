@@ -389,6 +389,16 @@
             plays.clear();
             loved.clear();
 
+            // Loves are a few pages, plays can be a hundred: hearts first.
+            const skippedLoved = await fetchAllPages('user.getLovedTracks', data => {
+                const list = data.lovedtracks;
+                for (const track of asArray(list.track)) {
+                    loved.add(makeKey(track.artist.name, track.name));
+                }
+                return Number(list['@attr'].totalPages) || 1;
+            });
+            repaint(true);
+
             const skippedPlays = await fetchAllPages('user.getTopTracks', (data, page) => {
                 const top = data.toptracks;
                 for (const track of asArray(top.track)) {
@@ -401,14 +411,6 @@
                     repaint(true);
                 }
                 return Number(top['@attr'].totalPages) || 1;
-            });
-
-            const skippedLoved = await fetchAllPages('user.getLovedTracks', data => {
-                const list = data.lovedtracks;
-                for (const track of asArray(list.track)) {
-                    loved.add(makeKey(track.artist.name, track.name));
-                }
-                return Number(list['@attr'].totalPages) || 1;
             });
 
             lastScrobbleTs = Math.floor(Date.now() / 1000);

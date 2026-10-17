@@ -2,6 +2,7 @@
 
 * Read credentials from a config file
 * Survive Spotify profile resets
+* Sync loved tracks before play counts
 
 ### 2.0.4: 2026-10-02
 
