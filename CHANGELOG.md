@@ -1,3 +1,7 @@
+### 2.1.1: 2026-11-29
+
+* Fix missing now playing heart on Spotify 1.3.8
+
 ### 2.1.0: 2026-10-17
 
 * Read credentials from a config file

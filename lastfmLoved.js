@@ -802,7 +802,8 @@
     }
 
     function decorateNowPlaying() {
-        const bar = document.querySelector('[data-testid="now-playing-widget"]');
+        // Spotify 1.3.8 renamed it to now-playing-widget-v2.
+        const bar = document.querySelector('[data-testid^="now-playing-widget"]');
         const track = nowPlayingTrack();
         if (!bar || !track) {
             return;
