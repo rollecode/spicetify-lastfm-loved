@@ -1,3 +1,7 @@
+### 2.1.2: 2026-12-20
+
+* Fix now playing heart position on Spotify 1.3.12
+
 ### 2.1.1: 2026-11-29
 
 * Fix missing now playing heart on Spotify 1.3.8
